@@ -25,7 +25,9 @@ public final class LootTables {
     public static final int[] DEFAULT_ENCHANT_LEVELS = {1, 2};
 
     private final Map<String, List<LootEntry>> supply = new HashMap<>();
+    private final Set<String> independentSupply = new HashSet<>();
     private final Map<String, List<LootEntry>> reward = new HashMap<>();
+    private final Map<String, Boolean> personal = new HashMap<>();
     /** 每个副本的随机附魔池（存名字，生成物品时才去注册表解析）。 */
     private final Map<String, List<String>> enchantPools = new HashMap<>();
     private final Map<String, int[]> enchantLevels = new HashMap<>();
@@ -36,6 +38,9 @@ public final class LootTables {
      * 光看解析结果分不出来 —— 编辑器里回读奖励箱内容、M4 决定要不要放箱子都得知道原始情况。
      */
     private final Set<String> configuredKeys = new HashSet<>();
+    private String legacyRevision;
+
+    public String legacyRevision() { return legacyRevision; }
 
     public static LootTables load(JavaPlugin plugin) {
         LootTables tables = new LootTables();
@@ -46,6 +51,7 @@ public final class LootTables {
         if (!file.exists()) {
             return tables;
         }
+        String revision = SafeYaml.revision(file);
         YamlConfiguration yaml = SafeYaml.read(file);
         // 每段 = 一个副本（现在：iron / gold / diamond；以后：模板名）
         ConfigurationSection dungeons = yaml.getConfigurationSection("dungeons");
@@ -62,7 +68,9 @@ public final class LootTables {
             }
             String key = id.toLowerCase(Locale.ROOT);
             tables.supply.put(key, parse(section.getList("supply-chest")));
-            tables.reward.put(key, parse(section.getList("reward-chest")));
+            boolean personal = mode(section, false);
+            tables.personal.put(key, personal);
+            tables.reward.put(key, personal ? parseIndependent(section.getList("reward-chest")) : parse(section.getList("reward-chest")));
             if (section.isSet("supply-chest")) {
                 tables.configuredKeys.add(key + ":supply-chest");
             }
@@ -72,6 +80,8 @@ public final class LootTables {
             tables.enchantPools.put(key, names(section.getList("enchant-pool")));
             tables.enchantLevels.put(key, levelRange(section.getList("enchant-levels")));
         }
+        if (!revision.equals(SafeYaml.revision(file))) { throw new SafeYaml.Problem("读取过程中 loot.yml 已修改，请重载后重试"); }
+        tables.legacyRevision = revision;
         plugin.getLogger().info("掉落表已载入：" + tables.supply.size() + " 个副本（loot.yml）");
         return tables;
     }
@@ -82,21 +92,70 @@ public final class LootTables {
     }
     public void overlay(String id, ConfigurationSection section) {
         String key = id.toLowerCase(Locale.ROOT);
+        boolean personalMode = mode(section, personalCompletion(id));
+        personal.put(key, personalMode);
+        if (section.isSet("supply-mode")) {
+            Object mode = section.get("supply-mode");
+            if (!"independent".equals(mode) && !"weighted".equals(mode)) {
+                throw new SafeYaml.Problem(id + " rewards.supply-mode 必须是 independent 或 weighted");
+            }
+            if (!section.isList("supply-chest")) { throw new SafeYaml.Problem(id + " 请同时填写 rewards.supply"); }
+            if ("independent".equals(mode)) { independentSupply.add(key); }
+            else { independentSupply.remove(key); }
+        }
         if (section.isSet("supply-chest")) {
             List<?> raw = section.getList("supply-chest");
             if (raw == null) { throw new SafeYaml.Problem(id + " rewards.supply 必须是列表"); }
-            supply.put(key, raw.isEmpty() ? List.of() : parse(raw)); configuredKeys.add(key + ":supply-chest");
+            boolean independent = independentSupply.contains(key);
+            List<LootEntry> pool = raw.isEmpty() ? List.of() : independent ? parseIndependent(raw) : parse(raw);
+            if (independent) {
+                long slots = 0;
+                for (LootEntry entry : pool) {
+                    int stack = entry.material().getMaxStackSize();
+                    if (stack <= 0) { throw new SafeYaml.Problem(id + " 补给池包含无效物品"); }
+                    if (entry.chance() > 0) { slots += (Math.max(1, Math.max(entry.min(), entry.max())) + (long) stack - 1) / stack; }
+                }
+                if (slots > 27) { throw new SafeYaml.Problem(id + " 补给池最多占用 27 格"); }
+            }
+            supply.put(key, pool); configuredKeys.add(key + ":supply-chest");
         }
         if (section.isSet("reward-chest")) {
             List<?> raw = section.getList("reward-chest");
             if (raw == null) { throw new SafeYaml.Problem(id + " rewards.completion 必须是列表"); }
-            reward.put(key, raw.isEmpty() ? List.of() : parse(raw)); configuredKeys.add(key + ":reward-chest");
+            reward.put(key, raw.isEmpty() ? List.of() : personalMode ? parseIndependent(raw) : parse(raw)); configuredKeys.add(key + ":reward-chest");
         }
         if (section.isSet("enchant-pool")) { enchantPools.put(key, names(section.getList("enchant-pool"))); }
         if (section.isSet("enchant-levels")) { enchantLevels.put(key, levelRange(section.getList("enchant-levels"))); }
     }
 
+    /** Validate a proposed persisted section before changing a file or the live table. */
+    static void validateOverlay(String id, ConfigurationSection section, boolean inheritedPersonal) {
+        LootTables proposed = new LootTables();
+        proposed.personal.put(id.toLowerCase(Locale.ROOT), inheritedPersonal);
+        proposed.overlay(id, section);
+    }
+
     /** 配置里是不是真的写了这一栏（{@code supply-chest} / {@code reward-chest}）。 */
+    private static boolean mode(ConfigurationSection section, boolean inherited) {
+        if (!section.isSet("completion-mode")) return inherited;
+        Object raw=section.get("completion-mode");
+        if (!(raw instanceof String text)||!Set.of("shared","personal").contains(text)) throw new SafeYaml.Problem("completion-mode 必须是 shared 或 personal");
+        if (!section.isList("reward-chest")) throw new SafeYaml.Problem("completion-mode 必须同时显式填写 completion 奖励列表");
+        return text.equals("personal");
+    }
+
+    public boolean personalCompletion(String id) { return personal.getOrDefault(id == null ? "" : id.toLowerCase(Locale.ROOT), false); }
+
+    public LootSnapshot snapshot(String id) { return snapshot(id, supply(id), reward(id)); }
+
+    /** Built-in tiers may resolve legacy fallback pools before a run starts. */
+    public LootSnapshot snapshot(String id, List<LootEntry> supply, List<LootEntry> reward) {
+        int[] levels = enchantLevelRange(id);
+        return new LootSnapshot(personalCompletion(id), configured(id, "supply-chest"), configured(id, "reward-chest"),
+                has(id) ? supply(id) : supply, has(id) ? reward(id) : reward,
+                enchantPool(id), levels[0], levels[1], id != null && independentSupply.contains(id.toLowerCase(Locale.ROOT)));
+    }
+
     public boolean configured(String dungeonId, String field) {
         String key = dungeonId == null ? "" : dungeonId.toLowerCase(Locale.ROOT);
         return configuredKeys.contains(key + ":" + field);
@@ -132,6 +191,7 @@ public final class LootTables {
             return out;
         }
         for (Object entry : raw) {
+            if (entry instanceof Map<?, ?> map && map.containsKey("amount")) throw new SafeYaml.Problem("amount 只用于显式 personal 模式；共享模式使用 min/max");
             LootEntry parsed = parseEntry(entry);
             if (parsed != null) {
                 out.add(parsed);
@@ -148,6 +208,7 @@ public final class LootTables {
             if (!(item instanceof Map<?, ?> map)) {
                 throw new SafeYaml.Problem("独立奖励必须逐项填写 item、amount、chance");
             }
+            for (Object key : map.keySet()) if (!Set.of("item","amount","min","max","chance","enchants","random-enchants","weight").contains(String.valueOf(key))) throw new SafeYaml.Problem("未知个人奖励字段："+key);
             if (map.containsKey("weight")) {
                 throw new SafeYaml.Problem("新格式奖励不使用 weight，请用 chance 填写独立概率");
             }

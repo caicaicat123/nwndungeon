@@ -39,8 +39,21 @@ public final class LootRoller {
 
     public static Map<Integer, ItemStack> roll(Random random, List<LootEntry> pool, int maxTypes,
                                                boolean rich, String dungeonId, NWNDungeon plugin) {
+        return roll(random, pool, maxTypes, rich, dungeonId, plugin, null);
+    }
+
+    public static Map<Integer, ItemStack> roll(Random random, List<LootEntry> pool, int maxTypes,
+                                               boolean rich, String dungeonId, NWNDungeon plugin, LootSnapshot settings) {
         Map<Integer, ItemStack> loot = new LinkedHashMap<>();
         if (pool == null || pool.isEmpty() || maxTypes <= 0) {
+            return loot;
+        }
+        if (!rich && settings != null && settings.independentSupply()) {
+            List<Integer> slots = new ArrayList<>();
+            for (int i = 0; i < 27; i++) { slots.add(i); }
+            java.util.Collections.shuffle(slots, random);
+            List<ItemStack> stacks = independent(random, pool, dungeonId, plugin, settings);
+            for (int i = 0; i < stacks.size(); i++) { loot.put(slots.get(i), stacks.get(i)); }
             return loot;
         }
         int types = rich ? Math.min(27, maxTypes) : 1 + random.nextInt(Math.min(3, maxTypes));
@@ -48,7 +61,7 @@ public final class LootRoller {
             int slot = random.nextInt(27);
             while (loot.containsKey(slot)) { slot = (slot + 1) % 27; }
             ItemStack stack = new ItemStack(selected.entry().material(), selected.amount());
-            applyEnchants(random, stack, selected.entry(), dungeonId, plugin);
+            applyEnchants(random, stack, selected.entry(), dungeonId, plugin, settings);
             loot.put(slot, stack);
         }
         return loot;
@@ -57,6 +70,11 @@ public final class LootRoller {
     /** 新配置的独立概率物品；按原版堆叠上限拆分，供每人奖励或补给箱使用。 */
     public static List<ItemStack> independent(Random random, List<LootEntry> entries,
                                                String dungeonId, NWNDungeon plugin) {
+        return independent(random, entries, dungeonId, plugin, null);
+    }
+
+    public static List<ItemStack> independent(Random random, List<LootEntry> entries,
+                                               String dungeonId, NWNDungeon plugin, LootSnapshot settings) {
         List<ItemStack> items = new ArrayList<>();
         for (LootSelection.Selected selected : LootSelection.independent(random, entries)) {
             int remaining = selected.amount();
@@ -67,7 +85,7 @@ public final class LootRoller {
             while (remaining > 0) {
                 int amount = Math.min(remaining, stackLimit);
                 ItemStack stack = new ItemStack(selected.entry().material(), amount);
-                applyEnchants(random, stack, selected.entry(), dungeonId, plugin);
+                applyEnchants(random, stack, selected.entry(), dungeonId, plugin, settings);
                 items.add(stack);
                 remaining -= amount;
             }
@@ -109,7 +127,7 @@ public final class LootRoller {
 
     /** 写死的附魔优先；没写又要求随机、或是"没有附魔的附魔书"就按该副本的池随机。 */
     private static void applyEnchants(Random random, ItemStack stack, LootEntry entry,
-                                      String dungeonId, NWNDungeon plugin) {
+                                      String dungeonId, NWNDungeon plugin, LootSnapshot settings) {
         if (entry.hasEnchants()) {
             entry.enchants().forEach((name, level) -> {
                 Enchantment enchantment = enchant(name, plugin);
@@ -122,11 +140,12 @@ public final class LootRoller {
         if (!entry.wantsRandomEnchants() && !entry.isBlankEnchantedBook()) {
             return;
         }
-        List<String> pool = plugin.lootTables().enchantPool(dungeonId);
+        List<String> pool = settings != null ? settings.enchantPool() : plugin.lootTables().enchantPool(dungeonId);
         if (pool.isEmpty()) {
             return;
         }
-        int[] levels = plugin.lootTables().enchantLevelRange(dungeonId);
+        int[] levels = settings != null ? new int[]{settings.enchantMin(), settings.enchantMax()}
+                : plugin.lootTables().enchantLevelRange(dungeonId);
         int min = entry.wantsRandomEnchants() ? Math.max(1, entry.randomEnchantMin()) : 1;
         int max = entry.wantsRandomEnchants() ? Math.max(min, entry.randomEnchantMax()) : 2;
         int count = min + random.nextInt(max - min + 1);

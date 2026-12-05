@@ -74,6 +74,10 @@ public final class Instances {
         public int kills;
         public final Map<UUID, Integer> deaths = new HashMap<>();
         public List<ItemStack> lastReward = new ArrayList<>();
+        public UUID rewardRunId;
+        public boolean personalCompletion;
+        private List<LootEntry> personalItems = List.of();
+        private LootSnapshot lootSnapshot;
         public final Map<UUID, Long> offlineSince = new HashMap<>();
         public Location lastPasteMin;
         public Location lastPasteMax;
@@ -236,9 +240,22 @@ public final class Instances {
         if (!ready() || plugin.preparingRun() || !plugin.canReserveRun()) { return false; }
         Tier tier = plugin.tier(tierId);
         if (tier == null) { return false; }
+        int concurrentLimit = Math.max(1, plugin.getConfig().getInt("tiers." + tier.id() + ".max-concurrent-runs", 8));
+        long active = slots.values().stream().filter(slot -> slot.busy && tier.id().equalsIgnoreCase(slot.tier)).count();
+        if (active >= concurrentLimit) {
+            failed.accept("此副本同时最多 " + concurrentLimit + " 局，请稍后再试。");
+            return false;
+        }
+        if (plugin.lootTables().personalCompletion(tierId) && !plugin.playerRewards().canAcceptNew()) { failed.accept("个人奖励存储不可用或待发记录已满，本次未扣体力"); return false; }
         for (Slot slot : slots.values()) {
             if (slot.busy) {
                 continue;
+            }
+            UUID rewardRunId = UUID.randomUUID();
+            LootSnapshot lootSnapshot = plugin.lootTables().snapshot(tierId, tier.supplyItems(), tier.rewardItems());
+            boolean personalCompletion = lootSnapshot.personalCompletion();
+            if (personalCompletion && !plugin.playerRewards().reserve(rewardRunId, tierId)) {
+                failed.accept("个人奖励存储不可用或待发记录已满，本次未扣体力"); return false;
             }
             slot.busy = true;
             slot.preparing = true;
@@ -246,6 +263,10 @@ public final class Instances {
             Object token = new Object();
             slot.buildToken = token;
             slot.failure = null;
+            slot.rewardRunId = rewardRunId;
+            slot.personalCompletion = personalCompletion;
+            slot.lootSnapshot = lootSnapshot;
+            slot.personalItems = lootSnapshot.reward();
             slot.staminaPaid.clear();
             slot.manualHold = false;
             slot.tier = tierId;
@@ -294,7 +315,7 @@ public final class Instances {
             };
             TickBudget budget = new TickBudget(work);
             long started = System.nanoTime();
-            List<Long> chunks = preparationChunks(slot, plan.dungeon(), min, max);
+            List<ChunkPreparation.Request> chunks = preparationChunks(slot, plan.dungeon(), min, max);
             try { preload(slot, token, chunks.iterator(), () -> {
                 slot.preparationPhase = "清理与建造";
                 slot.buildTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
@@ -361,69 +382,36 @@ public final class Instances {
     }
 
     private java.util.Iterator<Runnable> clearOperations(Location min, Location max) {
-        // next()/run() 成对使用，复用同一个游标，避免每次开本分配近六十万个闭包。
-        class Cursor implements java.util.Iterator<Runnable>, Runnable {
-            int x = min.getBlockX(), z = min.getBlockZ(), y = min.getBlockY();
-            int bx, by, bz;
-            public boolean hasNext() { return x <= max.getBlockX(); }
-            public Runnable next() {
-                if (!hasNext()) { throw new java.util.NoSuchElementException(); }
-                bx = x; by = y; bz = z;
-                if (++y > max.getBlockY()) {
-                    y = min.getBlockY();
-                    if (++z > max.getBlockZ()) { z = min.getBlockZ(); x++; }
-                }
-                return this;
-            }
-            public void run() {
-                // 不为清理一片从未建造过的虚空生成新区块。
-                if (!world.isChunkLoaded(bx >> 4, bz >> 4)) { return; }
-                Block block = world.getBlockAt(bx, by, bz);
-                if (!block.getType().isAir()) { block.setType(Material.AIR, false); }
-            }
-        }
-        return new Cursor();
+        return new BlockClearCursor(world, min, max);
     }
 
-    private List<Long> preparationChunks(Slot slot, Dungeon dungeon, Location dirtyMin, Location dirtyMax) {
-        java.util.Set<Long> chunks = new java.util.LinkedHashSet<>();
-        int minX = slot.origin.getBlockX() - 16;
-        int maxX = slot.origin.getBlockX() + 10 * DungeonBuilder.PITCH + 60;
-        int minZ = slot.origin.getBlockZ() - 16;
-        int maxZ = slot.origin.getBlockZ() + DungeonBuilder.ROOM + 20;
-        for (int x = dirtyMin.getBlockX() >> 4; x <= dirtyMax.getBlockX() >> 4; x++) {
-            for (int z = dirtyMin.getBlockZ() >> 4; z <= dirtyMax.getBlockZ() >> 4; z++) {
-                if (world.isChunkGenerated(x, z)) { chunks.add(chunkKey(x, z)); }
-            }
-        }
-        // 与战斗阶段票据范围一致，建造期间也保持加载。
-        int end = slot.origin.getBlockX() + (dungeon.rooms.size() - 1) * DungeonBuilder.PITCH + DungeonBuilder.ROOM;
-        for (int x = minX >> 4; x <= (end + 16) >> 4; x++) {
-            for (int z = minZ >> 4; z <= maxZ >> 4; z++) { chunks.add(chunkKey(x, z)); }
-        }
-        return new ArrayList<>(chunks);
+    private List<ChunkPreparation.Request> preparationChunks(Slot slot, Dungeon dungeon, Location dirtyMin, Location dirtyMax) {
+        return ChunkPreparation.plan(slot.origin.getBlockX(), slot.origin.getBlockZ(), dungeon.rooms.size(),
+                dirtyMin.getBlockX(), dirtyMin.getBlockZ(), dirtyMax.getBlockX(), dirtyMax.getBlockZ());
     }
 
     private static long chunkKey(int x, int z) { return ((long) x << 32) | (z & 0xffffffffL); }
 
-    private void preload(Slot slot, Object token, java.util.Iterator<Long> chunks, Runnable done,
+    private void preload(Slot slot, Object token, java.util.Iterator<ChunkPreparation.Request> chunks, Runnable done,
                          java.util.function.Consumer<String> failed) {
-        if (!slot.busy || slot.buildToken != token) { return; }
-        if (!chunks.hasNext()) { done.run(); return; }
-        long key = chunks.next();
-        int x = (int) (key >> 32), z = (int) key;
-        world.getChunkAtAsync(x, z, true).orTimeout(30, java.util.concurrent.TimeUnit.SECONDS).whenComplete((chunk, error) -> {
-            if (!plugin.isEnabled()) { return; }
-            Bukkit.getScheduler().runTask(plugin, () -> {
-                if (!slot.busy || slot.buildToken != token) { return; }
-                if (error != null) { abortPreparation(slot, token, failed, "区块加载失败：" + error.getMessage()); return; }
-                try {
-                    world.addPluginChunkTicket(x, z, plugin);
-                    slot.preparationChunks.add(key);
-                    preload(slot, token, chunks, done, failed);
-                } catch (RuntimeException e) { abortPreparation(slot, token, failed, e.getMessage()); }
-            });
-        });
+        java.util.function.Consumer<Runnable> later = task -> {
+            if (!plugin.isEnabled()) return;
+            try { Bukkit.getScheduler().runTask(plugin, task); }
+            catch (org.bukkit.plugin.IllegalPluginAccessException e) {
+                if (plugin.isEnabled()) throw e;
+            }
+        };
+        new ChunkLoadQueue<>(chunks,
+                request -> world.getChunkAtAsync(request.x(), request.z(), request.generate())
+                        .orTimeout(30, java.util.concurrent.TimeUnit.SECONDS),
+                (request, chunk) -> {
+                    world.addPluginChunkTicket(request.x(), request.z(), plugin);
+                    slot.preparationChunks.add(request.key());
+                },
+                () -> plugin.isEnabled() && slot.busy && slot.buildToken == token,
+                later, done,
+                error -> abortPreparation(slot, token, failed, "区块加载失败：" + error.getMessage()),
+                4, Math.min(16, plugin.buildOperationsPerTick()), plugin.buildNanosPerTick(), System::nanoTime).start();
     }
 
     private void abortPreparation(Slot slot, Object token, java.util.function.Consumer<String> failed, String reason) {
@@ -575,6 +563,7 @@ public final class Instances {
     /** 插件卸载 / 关服前把所有槽位的票据撤掉，别把区块钉到下一个生命周期。 */
     public void releaseAllTickets() {
         for (Slot slot : slots.values()) {
+            if (slot.personalCompletion) { plugin.playerRewards().releaseReservation(slot.rewardRunId); }
             slot.buildToken = null;
             if (slot.buildTask != null) { slot.buildTask.cancel(); slot.buildTask = null; }
             dropPreparationChunks(slot);
@@ -586,14 +575,17 @@ public final class Instances {
     public void grantRewards(Slot slot, Dungeon.Room room) {
         Tier tier = tierFor(slot);
         if (room.bossRoom) {
+            if (slot.personalCompletion && !plugin.playerRewards().award(slot.rewardRunId, slot.tier, slot.entranceOf.keySet(), slot.personalItems, slot.lootSnapshot)) {
+                fail(slot, "个人奖励无法安全记录", null); return;
+            }
             if (room.exitPlate != null) {
                 // 模板副本：通关后出现离开压力板（踩上去就出去）
                 placePlate(room.exitPlate);
                 return;
             }
-            if (room.chestSpot != null && tier != null) {
+            if (room.chestSpot != null && tier != null && !slot.personalCompletion) {
                 // 抽好的奖励留一份，通关结算界面里展示
-                Map<Integer, ItemStack> loot = rollLoot(tier.rewardItems(), 7, true, slot.tier);
+                Map<Integer, ItemStack> loot = rollLoot(slot.lootSnapshot != null ? slot.lootSnapshot.reward() : tier.rewardItems(), 7, true, slot.tier, slot.lootSnapshot);
                 slot.lastReward = new ArrayList<>(loot.values());
                 placeChest(room.chestSpot, loot);
             }
@@ -604,7 +596,7 @@ public final class Instances {
             return;
         }
         if (room.chestSpot != null && tier != null) {
-            fillChest(room.chestSpot, tier.supplyItems(), 3, false, slot.tier);
+            fillChest(room.chestSpot, slot.lootSnapshot != null ? slot.lootSnapshot.supply() : tier.supplyItems(), 3, false, slot.tier, slot.lootSnapshot);
         }
         if (room.plateSpot != null) {
             placePlate(room.plateSpot);
@@ -656,16 +648,16 @@ public final class Instances {
      * 拿到的快照背包是个空壳，填完再 update() 写回去等于把空背包覆盖回去 ——
      * 箱子就是空的。所以先放箱子，下一 tick 再用实时状态直接改世界里的容器。
      */
-    private void fillChest(Location location, List<LootEntry> pool, int maxTypes, boolean rich, String tierId) {
+    private void fillChest(Location location, List<LootEntry> pool, int maxTypes, boolean rich, String tierId, LootSnapshot settings) {
         if (pool.isEmpty()) {
             return;
         }
         // D6：这一段配置里要是压根没写补给箱那一栏，就别放箱子 ——
         // 否则 LootTables 的空池兜底会变成"每关固定塞一块面包"（那个兜底是给内置副本用的）。
-        if (!plugin.lootTables().configured(tierId, "supply-chest")) {
+        if (!(settings != null ? settings.supplyConfigured() : plugin.lootTables().configured(tierId, "supply-chest"))) {
             return;
         }
-        placeChest(location, rollLoot(pool, maxTypes, rich, tierId));
+        placeChest(location, rollLoot(pool, maxTypes, rich, tierId, settings));
     }
 
     /** 先放箱子，下一 tick 再写内容（新放下的方块实体要等一 tick 才稳定）。 */
@@ -679,8 +671,8 @@ public final class Instances {
      * （1.5.0 之前这段逻辑在本类里，自建副本又抄了一份；M6 把两份合成一份，
      * 内置副本这条路的抽奖结果不变 —— 逐行对比过，只是换了执行位置）。
      */
-    private Map<Integer, ItemStack> rollLoot(List<LootEntry> pool, int maxTypes, boolean rich, String tierId) {
-        return LootRoller.roll(random, pool, maxTypes, rich, tierId, plugin);
+    private Map<Integer, ItemStack> rollLoot(List<LootEntry> pool, int maxTypes, boolean rich, String tierId, LootSnapshot settings) {
+        return LootRoller.roll(random, pool, maxTypes, rich, tierId, plugin, settings);
     }
 
     /** 清场广播：给副本里所有人发消息（击杀清场与兜底清场共用）。 */
@@ -739,6 +731,7 @@ public final class Instances {
         room.cleared = true;
         room.emptySince = 0;
         grantRewards(slot, room);
+        if (slot.failure != null) return;
         announceCleared(slot, room);
         if (room.bossRoom) {
             showSummary(slot);
@@ -873,7 +866,7 @@ public final class Instances {
                 continue;
             }
             int deaths = slot.deaths.getOrDefault(uuid, 0);
-            String rank = rank(slot, elapsed, deaths);
+            String rank = rank(slot.limitMinutes, elapsed, deaths);
             player.sendMessage("§5[副本]§r §a通关！用时 §f" + formatDuration(elapsed)
                     + "§a，击杀 §f" + slot.kills + "§a，评级 §e" + rank + "§a。");
             Tier tier = tierFor(slot);
@@ -893,8 +886,8 @@ public final class Instances {
     }
 
     /** 评级：用时（相对限时）+ 死亡次数。S = 半场以内且零死亡；A = 3/4 限时以内且最多死一次；其余 B。 */
-    private String rank(Slot slot, long elapsed, int deaths) {
-        long limit = Math.max(1, slot.limitMinutes) * 60_000L;
+    static String rank(int limitMinutes, long elapsed, int deaths) {
+        long limit = Math.max(1, limitMinutes) * 60_000L;
         double ratio = limit <= 0 ? 1 : elapsed / (double) limit;
         if (ratio <= 0.5 && deaths == 0) {
             return "S";
@@ -923,6 +916,7 @@ public final class Instances {
         inventory.setItem(4, named(new ItemStack(rankIcon(rank)), "§e评级 " + rank,
                 "§7难度 " + (tier == null ? slot.tier : tier.display()),
                 "§7用时 " + formatDuration(elapsed) + " / 限时 " + limit + " 分"));
+        inventory.setItem(NWNDungeon.SUMMARY_CLOSE_SLOT, named(new ItemStack(Material.BARRIER), "§c关闭结算"));
         inventory.setItem(10, named(new ItemStack(Material.CLOCK), "§b用时",
                 "§f" + formatDuration(elapsed) + " §7（限时 " + limit + " 分）"));
         inventory.setItem(12, named(new ItemStack(Material.IRON_SWORD), "§c击杀",
@@ -930,7 +924,10 @@ public final class Instances {
         inventory.setItem(14, named(new ItemStack(Material.SKELETON_SKULL), "§c死亡",
                 "§f" + deaths + " §7次（" + player.getName() + "）"));
         List<String> lore = new ArrayList<>();
-        if (slot.lastReward.isEmpty()) {
+        if (slot.personalCompletion) {
+            lore.add("§7物品按个人模式分别结算");
+            lore.add("§7待发物品将在背包腾空后补发");
+        } else if (slot.lastReward.isEmpty()) {
             lore.add("§7无");
         } else {
             for (ItemStack stack : slot.lastReward) {
@@ -946,7 +943,7 @@ public final class Instances {
         return inventory;
     }
 
-    private Material rankIcon(String rank) {
+    static Material rankIcon(String rank) {
         return switch (rank) {
             case "S" -> Material.NETHER_STAR;
             case "A" -> Material.DIAMOND;
@@ -1133,9 +1130,9 @@ public final class Instances {
                 continue;
             }
             // 只剩首领、而它还没被"确认击杀"：**绝不在这里强制推进**。
-            // 它的死活交给 checkBossRooms（找回 / 补刷 / 补刷用尽才放行）。
+            // 失踪交给 checkBossRooms 找回或补刷，恢复用尽则结束本局。
             // 以前这里会把"名单里只剩首领"当成"房间没人了"，10 秒后强制推进 → 直接结算。
-            if (room.bossRoom && !room.bossKilled) {
+            if (room.bossRoom && room.waveIndex == room.waves.size() - 1 && !room.bossKilled) {
                 room.emptySince = 0;
                 continue;
             }
@@ -1187,34 +1184,22 @@ public final class Instances {
         if (!ready() || !isInstanceWorld(entity.getWorld())) {
             return false;
         }
+        UUID uuid = entity.getUniqueId();
         for (Slot slot : slots.values()) {
             if (!slot.busy || slot.failure != null || slot.dungeon == null) {
                 continue;
             }
             for (Dungeon.Room room : slot.dungeon.rooms) {
-                if (room.mobs.remove(entity.getUniqueId())) {
-                    room.entities.remove(entity.getUniqueId());
-                    room.mobRecovery.remove(entity.getUniqueId());
+                if (room.mobs.remove(uuid)) {
+                    room.entities.remove(uuid);
+                    room.mobRecovery.remove(uuid);
                     room.kills++;
                     slot.kills++;
-                    room.missingSeconds.remove(entity.getUniqueId());
-                    room.lastSeen.remove(entity.getUniqueId());
-                    // 首领"确认击杀"：1.4.13 要求必须有死亡事件；1.5.0 再进一步**判定死因归属** ——
-                    // 被玩家打死的、包括被打进岩浆/打落虚空的，都算玩家赢（见 PlayerHits）；
-                    // 从头到尾没人碰过它、自己消失的，不算通关，走补刷。
-                    if (room.bossId != null && room.bossId.equals(entity.getUniqueId())) {
-                        boolean byPlayer = PlayerHits.countsAsPlayerKill(entity, slot.entranceOf::containsKey);
-                        if (byPlayer) {
-                            room.bossKilled = true;
-                            plugin.getLogger().info("首领确认击杀（第 " + room.displayIndex + " 间）："
-                                    + PlayerHits.describe(entity) + "，位置 " + xyz(entity.getLocation()));
-                        } else {
-                            room.bossKilled = false;
-                            plugin.getLogger().warning("首领**不算被玩家打死**（第 " + room.displayIndex + " 间）："
-                                    + PlayerHits.describe(entity) + "，位置 " + xyz(entity.getLocation())
-                                    + " → 这一间不放行，交给补刷；反复出现请检查首领房落脚点");
-                        }
-                        PlayerHits.forget(entity);
+                    room.missingSeconds.remove(uuid);
+                    room.lastSeen.remove(uuid);
+                    if (uuid.equals(room.bossId)) {
+                        room.bossKilled = true;
+                        room.bossEntity = null;
                     }
                     if (room.mobs.isEmpty() && !room.wavePending && !room.cleared && !room.spawning) {
                         advanceWave(slot, room);
@@ -1246,7 +1231,7 @@ public final class Instances {
             slot.bar.setProgress(1.0);
             return;
         }
-        if (target.bossRoom && target.bossId != null) {
+        if (target.bossRoom && !target.bossKilled && target.bossId != null) {
             double configured = slot.settings != null ? slot.settings.bossHealth() : target.initialBossHealth;
             try { MobHealth.updateBar(slot.bar, "首领", MobHealth.forBar(target.bossId, target.bossEntity), configured); }
             catch (MobSpawner.Failure e) { fail(slot, e.getMessage(), e); }
@@ -1270,6 +1255,7 @@ public final class Instances {
         if (!slot.busy) {
             return;
         }
+        if (slot.personalCompletion) { plugin.playerRewards().releaseReservation(slot.rewardRunId); }
         boolean wasPreparing = slot.preparing;
         slot.buildToken = null;
         if (slot.buildTask != null) { slot.buildTask.cancel(); slot.buildTask = null; }
@@ -1281,7 +1267,6 @@ public final class Instances {
                 if (room.waveTask != null) { room.waveTask.cancel(); room.waveTask = null; }
                 room.wavePending = false;
                 for (LivingEntity entity : room.entities.values()) {
-                    PlayerHits.forget(entity);
                     if (!entity.isDead()) { MythicMobsSupport.remove(entity); }
                 }
                 room.entities.clear();
@@ -1304,6 +1289,10 @@ public final class Instances {
                 if (slot.bar != null) {
                     slot.bar.removePlayer(player);
                 }
+                if (plugin.playerRecovery().restore(player, plugin.returnToEntrance()) != PlayerRecovery.Result.NONE) {
+                    player.sendMessage("§5[副本]§r " + reason);
+                    continue;
+                }
                 Location back = plugin.returnToEntrance() ? slot.entranceOf.get(uuid) : null;
                 player.teleport(back != null ? back : world.getSpawnLocation());
                 GameMode previous = slot.modeOf.get(uuid);
@@ -1315,7 +1304,7 @@ public final class Instances {
             } else {
                 // 人不在线：留张回家票，等他上线时送回进本前的位置
                 Location back = slot.entranceOf.get(uuid);
-                if (back != null) {
+                if (back != null && !plugin.playerRecovery().has(uuid)) {
                     pendingReturns.put(uuid, new ReturnTicket(back, slot.modeOf.get(uuid)));
                 }
             }
@@ -1356,8 +1345,14 @@ public final class Instances {
                 player.teleport(target);
             }
             player.setGameMode(GameMode.ADVENTURE);
+            player.setFlying(false);
+            player.setAllowFlight(false);
             player.sendMessage("§5[副本]§r §a欢迎回来，已把你接回副本（死亡会回到最近的检查点）。");
             player.sendMessage("§7输入 §f/dungeon leave §7可以离开副本。");
+            return;
+        }
+        if (plugin.playerRecovery().restore(player, true) != PlayerRecovery.Result.NONE) {
+            pendingReturns.remove(player.getUniqueId());
             return;
         }
         ReturnTicket ticket = pendingReturns.remove(player.getUniqueId());
@@ -1403,13 +1398,11 @@ public final class Instances {
         if (slot.bar != null) {
             slot.bar.removePlayer(player);
         }
-        if (back != null) {
-            player.teleport(back);
+        if (plugin.playerRecovery().restore(player, true) == PlayerRecovery.Result.NONE) {
+            if (back != null) { player.teleport(back); }
+            if (previous != null) { player.setGameMode(previous); }
+            restoreMode(player);
         }
-        if (previous != null) {
-            player.setGameMode(previous);
-        }
-        restoreMode(player);
         player.sendMessage("§5[副本]§r " + reason);
         if (slot.entranceOf.isEmpty()) {
             release(slot, "副本已清空，槽位回收。");
@@ -1438,11 +1431,11 @@ public final class Instances {
                 if (player == null || !player.isOnline()) {
                     // 掉线先留着位置（配置 instance.empty-recycle-minutes，默认 5 分钟），到期才摘出去
                     long since = slot.offlineSince.computeIfAbsent(uuid, key -> now);
-                    if (now - since <= plugin.recycleMinutes() * 60_000L) {
+                    if (now - since < plugin.recycleDelayMillis()) {
                         continue;
                     }
                     Location back = slot.entranceOf.get(uuid);
-                    if (back != null) {
+                    if (back != null && !plugin.playerRecovery().has(uuid)) {
                         pendingReturns.put(uuid, new ReturnTicket(back, slot.modeOf.get(uuid)));
                     }
                     if (slot.bar != null && player != null) {

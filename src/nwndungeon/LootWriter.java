@@ -14,7 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * 把编辑器 GUI 里放好的物品**写进 {@code loot.yml}**（Q5：奖励物品复用现有掉落表，段名 = 副本名）。
+ * 把编辑器物品写入对应单副本文件；仅没有新版来源时沿用旧掉落表。
  *
  * <p>为什么物品从 GUI 来、数值从配置来：GUI 里最自然的是"放东西"，
  * 而权重 / 概率 / 数量区间这些数值在 yml 里改最方便（还能直接看到语法）。
@@ -29,6 +29,32 @@ public final class LootWriter {
     private LootWriter() {
     }
 
+    /** Binds a rendered editor to its source version and accepted in-memory loot settings. */
+    public record EditSource(String dungeonId, File file, String revision, String legacyRevision, LootSnapshot settings) { }
+
+    public static EditSource capture(NWNDungeon plugin, String id) {
+        File legacy = new File(plugin.getDataFolder(), "loot.yml");
+        File file = plugin.lootConfigFile(id).getAbsoluteFile();
+        String loaded = plugin.lootTables() == null ? null : plugin.lootTables().legacyRevision();
+        if (loaded == null) { loaded = SafeYaml.revision(legacy); }
+        String revision = file.toPath().normalize().equals(legacy.toPath().toAbsolutePath().normalize())
+                ? loaded : plugin.lootConfigRevision(id);
+        EditSource source = new EditSource(id, file, revision, loaded,
+                plugin.lootTables() == null ? LootSnapshot.empty() : plugin.lootTables().snapshot(id));
+        verify(plugin, id, source);
+        return source;
+    }
+
+    private static void verify(NWNDungeon plugin, String id, EditSource expected) {
+        if (expected == null || !expected.dungeonId().equalsIgnoreCase(id)
+                || !plugin.lootConfigFile(id).toPath().toAbsolutePath().normalize().equals(expected.file().toPath().normalize())
+                || !expected.revision().equals(SafeYaml.revision(expected.file()))
+                || !expected.legacyRevision().equals(SafeYaml.revision(new File(plugin.getDataFolder(), "loot.yml")))
+                || !expected.settings().equals(plugin.lootTables() == null ? LootSnapshot.empty() : plugin.lootTables().snapshot(id))) {
+            throw new SafeYaml.Problem("奖励配置已变化，保留当前文件；请重载后重新打开编辑界面");
+        }
+    }
+
     /**
      * 写一段掉落表。
      *
@@ -36,10 +62,17 @@ public final class LootWriter {
      * @return 写进去几项；items 为空时返回 0（并把这一段清掉）
      */
     public static int write(NWNDungeon plugin, String dungeonName, String key, List<ItemStack> items) {
+        return write(plugin, dungeonName, key, items, capture(plugin, dungeonName));
+    }
+
+    public static int write(NWNDungeon plugin, String dungeonName, String key, List<ItemStack> items, EditSource expected) {
+        if (!List.of("supply-chest", "reward-chest").contains(key)) { throw new SafeYaml.Problem("未知奖励栏目：" + key); }
+        verify(plugin, dungeonName, expected);
         File file = new File(plugin.getDataFolder(), "loot.yml");
         String revision = SafeYaml.revision(file);
         YamlConfiguration yaml = SafeYaml.read(file);
-        String path = "dungeons." + dungeonName + "." + key;
+        LootSnapshot settings = plugin.lootTables() == null ? LootSnapshot.empty() : plugin.lootTables().snapshot(dungeonName);
+        boolean independent = "reward-chest".equals(key) ? settings.personalCompletion() : settings.independentSupply();
         List<Map<String, Object>> out = new ArrayList<>();
         for (ItemStack stack : items) {
             if (stack == null || stack.getType().isAir()) {
@@ -47,11 +80,15 @@ public final class LootWriter {
             }
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("item", stack.getType().name());
-            map.put("weight", 1);
             map.put("chance", 1.0);
             int amount = Math.max(1, stack.getAmount());
-            map.put("min", amount);
-            map.put("max", amount);
+            if (independent) {
+                map.put("amount", amount);
+            } else {
+                map.put("weight", 1);
+                map.put("min", amount);
+                map.put("max", amount);
+            }
             Map<String, Integer> enchants = enchantsOf(stack);
             if (!enchants.isEmpty()) {
                 map.put("enchants", enchants);
@@ -63,8 +100,20 @@ public final class LootWriter {
             plugin.getLogger().info("已把 " + out.size() + " 项写进 " + plugin.lootConfigFile(dungeonName).getName());
             return out.size();
         }
-        if (out.isEmpty()) { yaml.set(path, null); }
-        else { yaml.set(path, out); }
+        if (!revision.equals(expected.revision()) || !revision.equals(expected.legacyRevision())) {
+            throw new SafeYaml.Problem("旧奖励配置已变化，请重载后重新打开编辑界面");
+        }
+        String root = yaml.isConfigurationSection("dungeons") ? "dungeons" : yaml.isConfigurationSection("tiers") ? "tiers" : null;
+        if (root == null) { throw new SafeYaml.Problem("loot.yml 必须包含 dungeons 或 tiers 配置段"); }
+        String sourceId = dungeonName;
+        int matches = 0;
+        for (String id : yaml.getConfigurationSection(root).getKeys(false)) {
+            if (id.equalsIgnoreCase(dungeonName)) { sourceId = id; matches++; }
+        }
+        if (matches > 1) { throw new SafeYaml.Problem("旧掉落表存在大小写重复ID，请先核对：" + dungeonName); }
+        String path = root + "." + sourceId + "." + key;
+        yaml.set(path, out); // Explicit empty pools remain valid even with completion-mode: personal.
+        LootTables.validateOverlay(sourceId, yaml.getConfigurationSection(root + "." + sourceId), false);
         SafeYaml.save(file, yaml, revision);
         plugin.reloadLoot();
         plugin.getLogger().info("已把 " + out.size() + " 项写进 loot.yml 的 " + path);

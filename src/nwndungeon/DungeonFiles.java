@@ -48,7 +48,6 @@ public final class DungeonFiles {
         if (id.isBlank() || id.length() > 64 || id.matches(".*[.\\\\/:&§].*")) { bad("id不能为空，也不能含点号、冒号、斜杠或颜色代码"); }
         String kind = yaml.getString("kind", "");
         if (!Set.of("generated", "template").contains(kind)) { bad("kind 必须是 generated（程序生成）或 template（自建地图）"); }
-        if (kind.equals("template") && Set.of("iron", "gold", "diamond", "template").contains(id.toLowerCase(Locale.ROOT))) { bad("自建副本不能占用内置ID：" + id); }
         YamlConfiguration out = new YamlConfiguration();
         out.set("structured-config", true);
         out.set("display", color(yaml.getString("name", id)));
@@ -87,6 +86,7 @@ public final class DungeonFiles {
         out.set("room-names", stages.stream().map(r -> r.get("name")).toList());
         ConfigurationSection boss = yaml.getConfigurationSection("boss");
         if (boss == null) { bad("缺少 boss 配置段"); }
+        if (MythicMobsSupport.reference(boss.getString("type"))) MythicMobsSupport.id(boss.getString("type"));
         if (!MythicMobsSupport.reference(boss.getString("type", "ZOMBIE")) && !boss.isSet("attributes.health")) { bad("原版/模板首领必须填写 boss.attributes.health"); }
         ConfigurationSection attributes = boss.getConfigurationSection("attributes");
         if (attributes != null) {
@@ -104,7 +104,9 @@ public final class DungeonFiles {
         out.set("boss.waves", stages.get(stages.size() - 1).get("waves"));
         out.set("boss.guards", mobs(yaml.get("boss.guards"), "boss.guards", true));
         copy(yaml, out, "rewards.supply", "supply-chest");
+        copy(yaml, out, "rewards.supply-mode", "supply-mode");
         copy(yaml, out, "rewards.completion", "reward-chest");
+        copy(yaml, out, "rewards.completion-mode", "completion-mode");
         copy(yaml, out, "rewards.enchant-pool", "enchant-pool");
         copy(yaml, out, "rewards.enchant-levels", "enchant-levels");
         return out;
@@ -165,10 +167,9 @@ public final class DungeonFiles {
         to.createSection(prefix);
         for (String key : from.getKeys(false)) { copy(from, to, key, prefix + "." + key); }
     }
-    public static void defaults(NWNDungeon plugin, ConfigurationSection config) {
-        File dir = new File(plugin.getDataFolder(), "dungeons");
-        if (config.getConfigurationSection("tiers") == null && !dir.exists()) {
-            for (String id : List.of("iron", "gold", "diamond")) { plugin.saveResource("dungeons/" + id + ".yml", false); }
+    public static void installExamples(NWNDungeon plugin) {
+        for (String id : List.of("iron", "gold", "diamond")) {
+            plugin.saveResource("dungeons/" + id + ".yml", false);
         }
     }
     static YamlConfiguration update(Document doc, DungeonDef def) {
@@ -228,6 +229,8 @@ public final class DungeonFiles {
         }
         ConfigurationSection pool = loot == null ? old : loot;
         for (String[] pair : List.of(new String[]{"supply-chest", "supply"}, new String[]{"reward-chest", "completion"}, new String[]{"enchant-pool", "enchant-pool"}, new String[]{"enchant-levels", "enchant-levels"})) { copy(pool, yaml, pair[0], "rewards." + pair[1]); }
+        copy(pool, yaml, "completion-mode", "rewards.completion-mode");
+        copy(pool, yaml, "supply-mode", "rewards.supply-mode");
         yaml.setComments("schema-version", List.of("新版配置：一个副本一个文件。修改后 /nwd reload，新开一局生效。"));
         yaml.setComments("entrance.weight", List.of("相对权重：本入口权重 / 所有可用入口权重之和。", "例如10、30、60三种入口，权重10的入口占10/100=10%；不是固定10%。"));
         yaml.setComments("rooms", List.of("id从1连续编号；name是玩家进入这一关时屏幕上的Title。", "每项waves是一波；mobs下逐行写 怪物名: 数量。最后一间必须 boss: true。", "首领房的waves为前置小怪波，最后自动生成boss.guards和首领本人。"));

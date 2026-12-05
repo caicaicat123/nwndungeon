@@ -34,12 +34,26 @@ public final class SafeYaml {
 
     public record Write(File file, YamlConfiguration yaml, String expectedRevision) { }
 
+    /** Parsed data and revision from the same bytes; subsequent saves still check for changes. */
+    public record Read(YamlConfiguration yaml, String revision) { }
+
     private SafeYaml() { }
 
     public static YamlConfiguration read(File file) {
         try {
             if (!file.exists()) { return new YamlConfiguration(); }
             return parse(new String(bytes(file.toPath()), StandardCharsets.UTF_8), file.getPath());
+        } catch (IOException e) {
+            throw new Problem("不能读取配置 " + file.getPath() + "：" + e.getMessage(), e);
+        }
+    }
+
+    /** A separate read followed by revision() could pair old data with a newer file's hash. */
+    public static Read readVersioned(File file) {
+        try {
+            if (!file.exists()) { return new Read(new YamlConfiguration(), MISSING); }
+            byte[] source = bytes(file.toPath());
+            return new Read(parse(new String(source, StandardCharsets.UTF_8), file.getPath()), hash(source));
         } catch (IOException e) {
             throw new Problem("不能读取配置 " + file.getPath() + "：" + e.getMessage(), e);
         }
@@ -71,6 +85,10 @@ public final class SafeYaml {
 
     /** 所有文件先验证和准备；逐文件原子替换；中途失败则恢复已替换文件的原内容。 */
     public static void saveAll(List<Write> writes) {
+        saveAllVersioned(writes);
+    }
+
+    private static Map<Path, String> saveAllVersioned(List<Write> writes) {
         Map<Path, byte[]> old = new LinkedHashMap<>();
         Map<Path, Path> staged = new LinkedHashMap<>();
         Map<Path, String> writtenRevisions = new LinkedHashMap<>();
@@ -100,6 +118,7 @@ public final class SafeYaml {
                 replace(entry.getValue(), target);
                 committed.add(target);
             }
+            return writtenRevisions;
         } catch (Exception failure) {
             for (int i = committed.size() - 1; i >= 0; i--) {
                 Path target = committed.get(i);
@@ -123,6 +142,12 @@ public final class SafeYaml {
 
     public static void save(File file, YamlConfiguration yaml, String expectedRevision) {
         saveAll(List.of(new Write(file, yaml, expectedRevision)));
+    }
+
+    /** Return the hash of the bytes committed, never a later external replacement's hash. */
+    public static String saveVersioned(File file, YamlConfiguration yaml, String expectedRevision) {
+        return saveAllVersioned(List.of(new Write(file, yaml, expectedRevision)))
+                .get(file.toPath().toAbsolutePath().normalize());
     }
 
     private static Path stage(Path target, byte[] output) throws IOException {

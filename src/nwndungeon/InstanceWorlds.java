@@ -24,7 +24,6 @@ import java.util.UUID;
 public final class InstanceWorlds {
 
     /** 空场多久就回收（毫秒）。 */
-    private static final long EMPTY_GRACE_MS = 10_000L;
 
     private final NWNDungeon plugin;
     private final WorldStore store;
@@ -32,8 +31,30 @@ public final class InstanceWorlds {
     private final Editor editor;
     private final Map<String, DungeonRun> runs = new LinkedHashMap<>();
     // 仅主线程读写；异步复制开始前就预占，避免重复点击共用同一个世界文件夹。
-    private final Map<String, String> opening = new LinkedHashMap<>();
-    private final Map<String, List<UUID>> openingParties = new LinkedHashMap<>();
+    private final Map<String, Opening> opening = new LinkedHashMap<>();
+
+    /** Main-thread state; keep the reservation until the asynchronous writer has finished. */
+    private static final class Opening {
+        final String name, slug;
+        final List<UUID> party;
+        final UUID rewardRunId = UUID.randomUUID();
+        final boolean personalCompletion;
+        final List<LootEntry> personalItems;
+        final LootSnapshot lootSnapshot;
+        boolean cancelled;
+        boolean rewardTransferred;
+        Opening(DungeonDef def, List<UUID> party, LootSnapshot lootSnapshot) {
+            name = def.name;
+            slug = def.slug;
+            this.party = List.copyOf(party);
+            this.lootSnapshot = lootSnapshot;
+            this.personalCompletion = lootSnapshot.personalCompletion();
+            this.personalItems = personalCompletion ? lootSnapshot.reward() : List.of();
+        }
+        boolean matches(String key) {
+            return key == null || name.equalsIgnoreCase(key) || (slug != null && slug.equalsIgnoreCase(key));
+        }
+    }
 
     public InstanceWorlds(NWNDungeon plugin, WorldStore store, DungeonRegistry registry, Editor editor) {
         this.plugin = plugin;
@@ -70,12 +91,12 @@ public final class InstanceWorlds {
     public boolean opening() { return !opening.isEmpty(); }
 
     public boolean isJoining(UUID uuid) {
-        return openingParties.values().stream().anyMatch(party -> party.contains(uuid));
+        return opening.values().stream().anyMatch(job -> job.party.contains(uuid));
     }
 
     private void finishOpening(String worldName) {
-        opening.remove(worldName);
-        openingParties.remove(worldName);
+        Opening job = opening.remove(worldName);
+        if (job != null && !job.rewardTransferred) { plugin.playerRewards().releaseReservation(job.rewardRunId); }
     }
 
     public List<DungeonRun> all() {
@@ -110,6 +131,9 @@ public final class InstanceWorlds {
             message(players, "§c「" + def.name + "」现在是关闭状态（world.enabled: false）。");
             return;
         }
+        if (plugin.lootTables().personalCompletion(def.name) && !plugin.playerRewards().canAcceptNew()) {
+            message(players, "§c个人奖励存储不可用或待发记录已满，请联系管理员；本次未扣体力。"); return;
+        }
         File template = store.templateFolder(def.slug);
         if (!WorldStore.looksLikeWorld(template)) {
             message(players, "§c「" + def.name + "」还没有保存过模板，先用 §f/nwmdungeon edit§c 搭一座。");
@@ -120,7 +144,7 @@ public final class InstanceWorlds {
             plugin.getLogger().warning("开本前校验（" + def.name + "）：" + problem);
         }
         int active = 0;
-        active += (int) opening.values().stream().filter(def.name::equals).count();
+        active += (int) opening.values().stream().filter(job -> def.name.equals(job.name)).count();
         for (DungeonRun run : runs.values()) {
             if (run.def().name.equals(def.name)) {
                 active++;
@@ -156,10 +180,13 @@ public final class InstanceWorlds {
         for (Player player : players) {
             party.add(player.getUniqueId());
         }
-        opening.put(worldName, def.name);
-        openingParties.put(worldName, party);
+        Opening job = new Opening(def, party, plugin.lootTables().snapshot(def.name));
+        if (job.personalCompletion && !plugin.playerRewards().reserve(job.rewardRunId, def.name)) {
+            message(players, "§c个人奖励存储不可用或待发记录已满，本次未扣体力。"); return;
+        }
+        opening.put(worldName, job);
         message(players, "§7正在复制副本世界…");
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        try { Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
                 store.copyFolder(template, folder);
             } catch (Exception e) {
@@ -167,13 +194,21 @@ public final class InstanceWorlds {
                 Bukkit.getScheduler().runTask(plugin, () -> {
                     finishOpening(worldName);
                     if (!WorldStore.deleteFolder(folder)) { plugin.addPendingDelete(folder); }
+                    if (job.cancelled) { return; }
                     message(players, "§c复制副本世界失败，看控制台。");
                 });
                 return;
             }
             Bukkit.getScheduler().runTask(plugin, () -> {
-                finishOpening(worldName);
-                try { enter(def, worldName, party, manualHold, cost); }
+                // Drop joining membership before revalidation, but retain the reward token until handoff.
+                opening.remove(worldName);
+                try {
+                    if (job.cancelled) {
+                        if (!WorldStore.deleteFolder(folder)) { plugin.addPendingDelete(folder); }
+                        return;
+                    }
+                    enter(def, worldName, party, manualHold, cost, job);
+                }
                 catch (RuntimeException e) {
                     DungeonRun run = runs.get(worldName);
                     if (run != null) {
@@ -182,10 +217,14 @@ public final class InstanceWorlds {
                     } else {
                         plugin.getLogger().severe("副本世界开局失败：" + e);
                         messageByIds(party, "§c副本世界开局失败，本次未扣体力。");
+                        World created = Bukkit.getWorld(worldName);
+                        if (created != null && !store.unload(created, false)) { plugin.addPendingDelete(folder); }
+                        else if (!WorldStore.deleteFolder(folder)) { plugin.addPendingDelete(folder); }
                     }
                 }
+                finally { if (!job.rewardTransferred) { plugin.playerRewards().releaseReservation(job.rewardRunId); } }
             });
-        });
+        }); } catch (RuntimeException failure) { finishOpening(worldName); throw failure; }
     }
 
     private int staminaCost(DungeonDef def) {
@@ -207,6 +246,17 @@ public final class InstanceWorlds {
 
     /** 回主线程：建世界、送人、开跑。 */
     private void enter(DungeonDef def, String worldName, List<UUID> party, boolean manualHold, int cost) {
+        Opening job = new Opening(def, party, plugin.lootTables().snapshot(def.name));
+        try { enter(def, worldName, party, manualHold, cost, job); }
+        finally { if (!job.rewardTransferred) { plugin.playerRewards().releaseReservation(job.rewardRunId); } }
+    }
+
+    private void enter(DungeonDef def, String worldName, List<UUID> party, boolean manualHold, int cost, Opening job) {
+        if (job.personalCompletion && !plugin.playerRewards().reserve(job.rewardRunId, def.name)) {
+            messageByIds(party, "§c个人奖励存储不可用或结算容量不足，本次未扣体力。");
+            if (!WorldStore.deleteFolder(store.folderOf(worldName))) { plugin.addPendingDelete(store.folderOf(worldName)); }
+            return;
+        }
         int actualCost = plugin.stamina().enabled() ? cost : 0;
         for (UUID uuid : party) {
             Player player = Bukkit.getPlayer(uuid);
@@ -229,21 +279,31 @@ public final class InstanceWorlds {
         // M2 的核心假设在这里被检查：世界是不是**读到了我们预置的那份拷贝**
         verifyCopy(def, world);
 
-        DungeonRun run = new DungeonRun(plugin, def, world, store, manualHold);
+        DungeonRun run = new DungeonRun(plugin, def, world, store, manualHold, job.rewardRunId, job.lootSnapshot);
         runs.put(worldName, run);
+        job.rewardTransferred = true;
         for (UUID uuid : party) {
             Player player = Bukkit.getPlayer(uuid);
             if (player == null || !player.isOnline()) {
                 continue;
             }
+            if (!plugin.playerRecovery().capture(player)) {
+                run.fail("不能持久保存进本前状态");
+                release(run, "§c进入副本取消，未完成的恢复记录已保留。");
+                return;
+            }
+            run.track(player);
             if (actualCost > 0 && !plugin.stamina().spend(player, actualCost)) {
                 player.sendMessage("§5[副本]§r §c体力不足，本次没扣（需要 " + actualCost + " 点）。");
+                run.untrack(uuid);
+                plugin.playerRecovery().restore(player, true);
                 continue;
             }
             run.paid(uuid, actualCost);
-            run.track(player);
             if (def.forceAdventure) {
                 player.setGameMode(GameMode.ADVENTURE);
+                player.setFlying(false);
+                player.setAllowFlight(false);
             }
             if (!player.teleport(run.startLocation())) {
                 run.fail("进本传送被取消");
@@ -301,6 +361,10 @@ public final class InstanceWorlds {
             if (player == null || !player.isOnline() || info == null) {
                 continue;
             }
+            if (plugin.playerRecovery().restore(player, plugin.returnToEntrance()) != PlayerRecovery.Result.NONE) {
+                player.sendMessage("§5[副本]§r " + reason);
+                continue;
+            }
             Location back = plugin.returnToEntrance() ? info.entrance : null;
             player.teleport(back != null ? back : Bukkit.getWorlds().get(0).getSpawnLocation());
             if (info.mode != null) {
@@ -331,7 +395,7 @@ public final class InstanceWorlds {
             return false;
         }
         DungeonRun.PlayerInfo info = run.untrack(player.getUniqueId());
-        if (info != null) {
+        if (info != null && plugin.playerRecovery().restore(player, true) == PlayerRecovery.Result.NONE) {
             if (info.entrance != null) {
                 player.teleport(info.entrance);
             }
@@ -350,6 +414,14 @@ public final class InstanceWorlds {
     /** 管理员强制结束（不写名字 = 全结束）。 */
     public int forceEnd(String dungeonKey) {
         int closed = 0;
+        for (Opening job : opening.values()) {
+            if (!job.cancelled && job.matches(dungeonKey)) {
+                job.cancelled = true;
+                plugin.playerRewards().releaseReservation(job.rewardRunId);
+                messageByIds(job.party, "§7管理员已取消正在准备的副本，本次未扣体力。");
+                closed++;
+            }
+        }
         for (DungeonRun run : all()) {
             if (dungeonKey == null || run.def().name.equalsIgnoreCase(dungeonKey)
                     || (run.def().slug != null && run.def().slug.equalsIgnoreCase(dungeonKey))) {
@@ -362,9 +434,19 @@ public final class InstanceWorlds {
 
     /** 玩家上线：如果他站在插件的临时世界里却没有对应的这一局，把他送回主城。 */
     public void resume(Player player) {
-        if (byPlayer(player.getUniqueId()) != null) {
+        DungeonRun run = byPlayer(player.getUniqueId());
+        if (run != null) {
+            if (player.teleport(run.respawnFor(player.getUniqueId()))) {
+                run.reattach(player);
+                if (run.def().forceAdventure) {
+                    player.setGameMode(GameMode.ADVENTURE);
+                    player.setFlying(false);
+                    player.setAllowFlight(false);
+                }
+            }
             return;
         }
+        if (plugin.playerRecovery().restore(player, true) != PlayerRecovery.Result.NONE) { return; }
         World world = player.getWorld();
         if (world == null || !Names.isOwnWorld(world.getName())) {
             return;
@@ -421,7 +503,7 @@ public final class InstanceWorlds {
             }
             if (run.emptySince == 0) {
                 run.emptySince = now;
-            } else if (now - run.emptySince > EMPTY_GRACE_MS) {
+            } else if (now - run.emptySince >= plugin.recycleDelayMillis()) {
                 release(run, "副本里没人了，这一局已结束。");
             }
         }

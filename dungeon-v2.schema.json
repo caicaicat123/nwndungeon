@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NWNDungeon 1.5.3 / dungeon schema v2",
+  "type": "object",
+  "required": ["schema-version", "id", "kind"],
+  "properties": {
+    "schema-version": {"const": 2},
+    "id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^./:&§\\\\]+$"},
+    "kind": {"enum": ["generated", "template"]},
+    "enabled": {"type": "boolean"},
+    "settings": {
+      "type": "object",
+      "properties": {
+        "time-limit-minutes": {"type":"integer","minimum":1},
+        "max-concurrent-runs": {"type":"integer","minimum":1},
+        "money-reward": {"type":"integer","minimum":0},
+        "stamina-cost": {"type":"integer","minimum":0}
+      }
+    },
+    "rooms": {
+      "type":"array","minItems":1,
+      "items": {
+        "type":"object","required":["id"],
+        "properties":{
+          "id":{"type":"integer","minimum":1}, "name":{"type":"string"}, "boss":{"type":"boolean"},
+          "waves":{"type":"array","items":{"type":"object","required":["mobs"],"properties":{"mobs":{"$ref":"#/$defs/wave"}}}}
+        }
+      }
+    },
+    "boss": {
+      "type":"object",
+      "properties":{
+        "type":{"type":"string"}, "guards":{"$ref":"#/$defs/roster"}, "attributes":{"type":"object"}, "equipment":{"type":"object"}
+      }
+    },
+    "rewards":{
+      "type":"object",
+      "properties":{
+        "completion-mode":{"enum":["shared","personal"]},
+        "completion":{"type":"array"}, "supply":{"type":"array"}
+      }
+    }
+  },
+  "if":{"not":{"properties":{"enabled":{"const":false}},"required":["enabled"]}},
+  "then":{"required":["rooms","boss"]},
+  "$defs":{
+    "roster":{"type":"object","additionalProperties":{"type":"integer","minimum":1,"maximum":256}},
+    "wave":{"allOf":[{"$ref":"#/$defs/roster"},{"minProperties":1}]}
+  }
+}

@@ -40,11 +40,13 @@ public final class MythicMobsSupport {
     public static void disconnect() { provider = null; helper = null; unavailable = "未安装或未启用 MythicMobs 5.x"; }
 
     public static boolean reference(String text) {
-        return text != null && text.regionMatches(true, 0, "MYTHIC:", 0, 7);
+        return text != null && (text.regionMatches(true, 0, "MYTHIC:", 0, 7)
+                || text.regionMatches(true, 0, "MM:", 0, 3));
     }
 
     public static String id(String reference) {
-        String id = reference.substring(7).trim();
+        if (!reference(reference)) throw new MobSpawner.Failure("需要 MM:ID 或 MYTHIC:ID");
+        String id = reference.substring(reference.indexOf(':') + 1).trim();
         if (id.isEmpty() || id.indexOf(':') >= 0 || id.indexOf(',') >= 0 || id.chars().anyMatch(Character::isWhitespace)) {
             throw new MobSpawner.Failure("神话怪引用应为 MYTHIC:怪物ID：" + reference);
         }
@@ -54,6 +56,17 @@ public final class MythicMobsSupport {
     private static Object api() {
         if (helper == null || provider == null || !provider.isEnabled()) { throw new MobSpawner.Failure(unavailable); }
         return helper;
+    }
+
+    public static boolean available() { return helper != null && provider != null && provider.isEnabled(); }
+
+    public static String status() { return available() ? provider.getDescription().getVersion() : unavailable; }
+
+    public static java.util.List<String> mobIds() {
+        api();
+        Object names = call(call(provider, "getMobManager"), "getMobNames");
+        if (!(names instanceof java.util.Collection<?> ids)) throw new MobSpawner.Failure("无法读取 MythicMobs 怪物目录");
+        return ids.stream().map(String.class::cast).sorted().toList();
     }
 
     /** 只接受可战斗的原版Mob载体，拒绝展示实体、玩家及不明载体。 */

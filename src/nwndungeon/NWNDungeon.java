@@ -33,16 +33,21 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -67,6 +72,7 @@ import java.util.stream.Collectors;
  * 同区块内的玩家一起传送到副本世界里的一个空槽位。门被破坏后永久失效。
  */
 public final class NWNDungeon extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+    static final int SUMMARY_CLOSE_SLOT = 8;
 
     private final Random random = new Random();
     private org.bukkit.configuration.file.FileConfiguration activeConfig;
@@ -92,9 +98,14 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
     private EntranceRegistry entranceRegistry;
     private Instances instances;
     private Stamina stamina;
+    private PlayerRecovery playerRecovery;
+
+    public PlayerRecovery playerRecovery() { return playerRecovery; }
     private LootTables lootTables;
+    private PlayerRewards playerRewards;
     private PanelConfig panelConfig;
     private final Map<Location, UUID> buttonPresser = new HashMap<>();
+    private final Set<Location> pendingEntranceTriggers = new HashSet<>();
     private final java.util.Set<Location> openPanels = new java.util.HashSet<>();
 
     // ---- v1.5.0 自建副本（管理员自己搭的副本，一局一个独立世界）----
@@ -146,7 +157,12 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         configurationReady = false;
         activeConfig = null;
         try {
+            boolean firstInstall = !getDataFolder().exists() || (!new File(getDataFolder(), "config.yml").exists()
+                    && !new File(getDataFolder(), "dungeons").exists()
+                    && !new File(getDataFolder(), "dungeons.yml").exists()
+                    && !new File(getDataFolder(), "registry.yml").exists());
             saveDefaultConfig();
+            if (firstInstall) { DungeonFiles.installExamples(this); }
             dungeonRegistry = new DungeonRegistry(this);
             getLogger().info("启动配置加载：从磁盘读取 " + getDataFolder().getAbsolutePath());
             loadConfigurationFromDisk(true, true);
@@ -159,6 +175,10 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         }
         entrances = new Entrances(this);
         entranceRegistry = new EntranceRegistry(this);
+        playerRecovery = new PlayerRecovery(this);
+        playerRewards = new PlayerRewards(this);
+        getServer().getScheduler().runTaskTimer(this, () -> playerRewards.pumpDeliveries(), 1L, 1L);
+        getServer().getScheduler().runTaskTimer(this, () -> playerRewards.retryOnline(), 100L, 100L);
         instances = new Instances(this);
         stamina = new Stamina(this);
         mobKey = new NamespacedKey(this, "mob_template");
@@ -186,6 +206,7 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         // 先清扫临时世界残留：这个版本的服务器**启动时会自动加载** dimensions 下的所有维度，
         // 崩溃留下的 nwndinst_* / nwndtpl_* 会被一起加载，白占内存
         getServer().getScheduler().runTask(this, () -> {
+            for (Player player : Bukkit.getOnlinePlayers()) { resumePlayer(player); }
             worldStore.cleanupLeftovers();
             this.dungeonEditor.warnAboutLostSessions();
             retryPendingDelete();
@@ -229,6 +250,12 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         // 撤掉给进行中的副本挂的区块票据，别把区块钉到下一个生命周期（1.4.13）
         if (instances != null) {
             instances.releaseAllTickets();
+        }
+        if (playerRewards != null) { playerRewards.clearReservations(); }
+        if (wasReady && playerRecovery != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                playerRecovery.restore(player, true, true);
+            }
         }
         if (wasReady) { savePendingDelete(); }
         MythicMobsSupport.disconnect();
@@ -344,27 +371,34 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         PanelConfig nextPanel = admin ? PanelConfig.load(this) : panelConfig;
         Map<String, MobTemplate> nextMobs = admin ? MobTemplate.loadAll(this) : null;
         var nextConfig = admin ? SafeYaml.read(new File(getDataFolder(), "config.yml")) : getConfig();
-        DungeonFiles.defaults(this, nextConfig);
         var documents = DungeonFiles.load(getDataFolder());
         if (admin) {
-            for (var doc : documents.documents().values()) {
-                if (doc.generated()) {
-                    String path = "tiers." + doc.id().toLowerCase(Locale.ROOT);
-                    if (!doc.enabled()) { nextConfig.set(path, null); }
-                    else {
-                        DungeonFiles.merge(doc.legacy(), nextConfig, path);
-                        nextConfig.set("generation.difficulty-weights." + doc.id().toLowerCase(Locale.ROOT),
-                                doc.yaml().getBoolean("entrance.random-generation", true) ? doc.yaml().getInt("entrance.weight", 10) : 0);
+            ConfigurationSection legacyTiers = nextConfig.getConfigurationSection("tiers");
+            if (legacyTiers != null) {
+                for (String id : legacyTiers.getKeys(false)) {
+                    if (documents.documents().containsKey(id.toLowerCase(Locale.ROOT))) {
+                        legacyTiers.set(id, null);
                     }
+                }
+            }
+            for (var doc : documents.documents().values()) {
+                if (doc.generated() && doc.enabled()) {
+                    String id = doc.id().toLowerCase(Locale.ROOT);
+                    DungeonFiles.merge(doc.legacy(), nextConfig, "tiers." + id);
+                    nextConfig.set("generation.difficulty-weights." + id,
+                            doc.yaml().getBoolean("entrance.random-generation", true) ? doc.yaml().getInt("entrance.weight", 10) : 0);
                 }
                 if (doc.enabled()) { nextLoot.overlay(doc.id(), doc.legacy()); }
             }
         }
         Map<String, Tier> nextTiers = admin ? prepareTiers(nextConfig, nextLoot) : null;
         DungeonRegistry.Pending pending = dev ? dungeonRegistry.prepareLoad(documents) : null;
-        if (nextTiers != null && pending != null) {
+        if (pending != null) {
+            Map<String, Tier> enabledTiers = admin ? nextTiers : tiers;
             for (String id : pending.definitions().keySet()) {
-                if (nextTiers.containsKey(id.toLowerCase(Locale.ROOT))) { throw new SafeYaml.Problem("副本ID同时用于程序副本和自建地图：" + id); }
+                if (enabledTiers.containsKey(id.toLowerCase(Locale.ROOT))) {
+                    throw new SafeYaml.Problem("副本ID同时用于程序副本和自建地图；如已更换地图来源，请管理员执行 /nwd reload：" + id);
+                }
             }
         }
         if (admin) {
@@ -716,6 +750,11 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
             return;
         }
         Block block = event.getBlock();
+        if (Entrances.isTriggerMaterial(block.getType())) {
+            Entrances.Entry entry = entrances.byTrigger(block.getLocation());
+            if (entry != null && entry.alive()) { queueEntranceTrigger(entry.door()); }
+            return;
+        }
         // 门是什么材质都行（木门 / 铁门 / 铜门）—— R2：不再硬编码铁门
         if (!(block.getBlockData() instanceof Door)) {
             return;
@@ -724,10 +763,19 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (block.getBlockData() instanceof Door data && data.getHalf() == Bisected.Half.TOP) {
             door = door.clone().subtract(0, 1, 0);
         }
-        trigger(door);
+        queueEntranceTrigger(door);
+    }
+
+    private void queueEntranceTrigger(Location door) {
+        if (door == null || !pendingEntranceTriggers.add(door)) { return; }
+        Bukkit.getScheduler().runTask(this, () -> {
+            pendingEntranceTriggers.remove(door);
+            trigger(door);
+        });
     }
 
     private void trigger(Location door) {
+        UUID presserId = buttonPresser.remove(door);
         if (!configurationReady) { return; }
         Entrances.Entry entry = entrances.get(door);
         if (entry == null || !entry.alive()) {
@@ -742,8 +790,8 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (!instances.ready()) {
             return;
         }
-        if (casts.containsKey(door)) {
-            return;   // 这扇门已经在读条了
+        if (casts.containsKey(door) || openPanels.contains(door)) {
+            return;
         }
         // 自建副本：先看它现在还能不能开（关掉了 / 不送人就只当装饰）
         DungeonDef dungeonDef = null;
@@ -761,9 +809,8 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (members.isEmpty()) {
             return;
         }
-        if (entryBlocked(members)) { buttonPresser.remove(door); return; }
+        if (entryBlocked(members)) { return; }
         // 区块里不止一个人：先弹确认面板（谁按下按钮谁确认），确认后才开始读条
-        UUID presserId = buttonPresser.remove(door);
         Player presser = presserId == null ? null : Bukkit.getPlayer(presserId);
         if (panelConfig != null && panelConfig.enabled && members.size() > 1 && presser != null
                 && !openPanels.contains(door) && !casts.containsKey(door)) {
@@ -1092,7 +1139,12 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (dungeonEditor != null && dungeonEditor.isEditingWorld(event.getBlock().getWorld())) {
             // 编辑态里当然要能拆方块；但**拆掉箱子要顺手把该箱子的标记删掉**
             // （不然开本时插件还会照坐标放一个新箱子出来，而管理员明明已经清掉了）
-            dungeonEditor.handleEditorBreak(player, event.getBlock());
+            try { dungeonEditor.handleEditorBreak(player, event.getBlock()); }
+            catch (SafeYaml.Problem failure) {
+                event.setCancelled(true);
+                player.sendMessage("§c方块未拆除：标记未保存。" + failure.getMessage());
+                getLogger().warning("编辑器方块破坏已取消：" + failure.getMessage());
+            }
             return;
         }
         if (inProtectedDungeonWorld(event.getBlock().getWorld())) {
@@ -1154,7 +1206,19 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                 }
             }
         }
-        // v1.5.0 自建副本：这只怪属于哪一局就推进哪一局
+        advanceAfterMobDeath(entity);
+    }
+
+    /** 苦力怕自爆会直接移除自身，服务端可能没有为它触发 EntityDeathEvent。 */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onCreeperExplosionRemoval(EntityRemoveEvent event) {
+        if (event.getCause() == EntityRemoveEvent.Cause.EXPLODE
+                && event.getEntity() instanceof org.bukkit.entity.Creeper creeper) {
+            advanceAfterMobDeath(creeper);
+        }
+    }
+
+    private void advanceAfterMobDeath(LivingEntity entity) {
         if (instanceWorlds != null) {
             DungeonRun run = instanceWorlds.byWorld(entity.getWorld());
             if (run != null && run.onMobDeath(entity)) {
@@ -1275,17 +1339,6 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         });
     }
 
-    /**
-     * 记下"这只怪最近被玩家打过"。
-     *
-     * <p>用途见 {@link PlayerHits}：首领被玩家打下虚空属于环境死亡，但**这一下是玩家打的**，
-     * 就该算玩家击杀 —— 只看死因会把它误判成"自己消失"。
-     */
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onEntityDamaged(org.bukkit.event.entity.EntityDamageByEntityEvent event) {
-        PlayerHits.recordFrom(event);
-    }
-
     /** 通关后房间中央的木门：右键即离开副本；自建副本的关卡门在没清场时不许推开。 */
     @EventHandler(priority = EventPriority.HIGH)
     public void onInteract(PlayerInteractEvent event) {
@@ -1318,6 +1371,11 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
             if (run != null) {
                 if (block.getBlockData() instanceof Door) {
                     Location lower = Markers.doorLower(block);
+                    if (event.getAction() == Action.RIGHT_CLICK_BLOCK
+                            && run.interactGate(handPlayer, lower, event.getHand() == EquipmentSlot.HAND)) {
+                        event.setCancelled(true);
+                        return;
+                    }
                     if (run.gateLocked(lower)) {
                         event.setCancelled(true);
                         event.getPlayer().sendMessage("§5[副本]§r §c这一关还没清完，门打不开。");
@@ -1337,11 +1395,17 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
             }
         }
         // ② 入口触发点（按钮 / 压力板 / 拉杆都行 —— 不再只认石头按钮）：
-        // 记下是谁按的；红石事件进来时才知道该给谁弹"确认队伍"面板
+        // 玩家右键可以直接触发已登记的按钮或拉杆，无需门收到红石信号。
         if (Entrances.isTriggerMaterial(block.getType()) && !instances.isInstanceWorld(block.getWorld())) {
             Entrances.Entry entry = entrances.byTrigger(block.getLocation());
             if (entry != null && entry.alive() && entry.door() != null) {
-                buttonPresser.put(entry.door(), event.getPlayer().getUniqueId());
+                if (event.getAction() == Action.PHYSICAL) {
+                    buttonPresser.put(entry.door(), handPlayer.getUniqueId());
+                } else if (event.getHand() == EquipmentSlot.HAND
+                        && event.useInteractedBlock() != org.bukkit.event.Event.Result.DENY) {
+                    buttonPresser.put(entry.door(), handPlayer.getUniqueId());
+                    queueEntranceTrigger(entry.door());
+                }
             }
             return;
         }
@@ -1365,6 +1429,16 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         }
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onGateMovement(PlayerMoveEvent event) {
+        if (instanceWorlds == null || event instanceof PlayerTeleportEvent || event.getTo() == null
+                || (event.getFrom().getBlockX() == event.getTo().getBlockX()
+                && event.getFrom().getBlockZ() == event.getTo().getBlockZ())) { return; }
+        Player player = event.getPlayer();
+        DungeonRun run = instanceWorlds.byWorld(player.getWorld());
+        if (run != null) { run.onGateCrossing(player, event.getFrom(), event.getTo()); }
+    }
+
     /** 结算界面只读：拦掉玩家在里面的任何点击。 */
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
@@ -1372,12 +1446,17 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (editorPanel != null && editorPanel.handleClick(event)) {
             return;
         }
-        if (event.getInventory().getHolder() instanceof Instances.SummaryHolder) {
+        if (isSummary(event.getInventory())) {
             event.setCancelled(true);
-            return;
-        }
-        if (event.getInventory().getHolder() instanceof DungeonRun.SummaryHolder) {
-            event.setCancelled(true);   // 自建副本的结算界面同样只读
+            if (event.getRawSlot() == SUMMARY_CLOSE_SLOT && event.getWhoClicked() instanceof Player player
+                    && (event.getClick().isLeftClick() || event.getClick().isRightClick())) {
+                var summary = event.getInventory().getHolder();
+                Bukkit.getScheduler().runTask(this, () -> {
+                    if (player.isOnline() && player.getOpenInventory().getTopInventory().getHolder() == summary) {
+                        player.closeInventory();
+                    }
+                });
+            }
             return;
         }
         if (event.getInventory().getHolder() instanceof EntryPanel.Holder holder) {
@@ -1400,6 +1479,16 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                 }
             }
         }
+    }
+
+    private static boolean isSummary(org.bukkit.inventory.Inventory inventory) {
+        return inventory.getHolder() instanceof Instances.SummaryHolder
+                || inventory.getHolder() instanceof DungeonRun.SummaryHolder;
+    }
+
+    @EventHandler
+    public void onSummaryDrag(InventoryDragEvent event) {
+        if (isSummary(event.getInventory())) { event.setCancelled(true); }
     }
 
     /** 关掉确认面板 = 取消（没点确认就不进本）；关掉奖励箱界面 = 把内容写进 loot.yml。 */
@@ -1474,6 +1563,14 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
     @EventHandler(priority = EventPriority.HIGH)
     public void onRespawn(PlayerRespawnEvent event) {
         Player player = event.getPlayer();
+        if (playerRecovery != null && playerRecovery.has(player.getUniqueId())) {
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (instances.byPlayer(player.getUniqueId()) == null
+                        && (instanceWorlds == null || instanceWorlds.byPlayer(player.getUniqueId()) == null)) {
+                    playerRecovery.restore(player, true);
+                }
+            }, 1L);
+        }
         if (instanceWorlds != null) {
             DungeonRun run = instanceWorlds.byPlayer(player.getUniqueId());
             if (run != null && run.world().equals(player.getWorld())) {
@@ -1508,13 +1605,25 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         if (!instances.ready()) {
             return;
         }
-        Bukkit.getScheduler().runTaskLater(this, () -> {
-            if (stamina != null) { stamina.current(player); }
+        Bukkit.getScheduler().runTaskLater(this, () -> resumePlayer(player), 1L);
+    }
+
+    private void resumePlayer(Player player) {
+        if (!player.isOnline()) { return; }
+        if (stamina != null) { stamina.current(player); }
+        if (playerRewards != null) { playerRewards.deliver(player); }
+        // Check live membership before consuming any recovery record or legacy mode marker.
+        if (instanceWorlds != null && instanceWorlds.byPlayer(player.getUniqueId()) != null) {
+            instanceWorlds.resume(player);
+            return;
+        }
+        if (instances != null && instances.byPlayer(player.getUniqueId()) != null) {
             instances.resume(player);
-            if (instanceWorlds != null) {
-                instanceWorlds.resume(player);
-            }
-        }, 1L);
+            return;
+        }
+        if (playerRecovery != null && playerRecovery.restore(player, true) != PlayerRecovery.Result.NONE) { return; }
+        if (instances != null) { instances.resume(player); }
+        if (instanceWorlds != null) { instanceWorlds.resume(player); }
     }
 
     // ------------------------------------------------------------ 指令
@@ -1540,6 +1649,16 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
     }
 
     /** 一次把两边的配置都重载了（统一 reload）。 */
+    @EventHandler
+    public void onMythicEnable(org.bukkit.event.server.PluginEnableEvent event) {
+        if ("MythicMobs".equals(event.getPlugin().getName())) MythicMobsSupport.connect(this);
+    }
+
+    @EventHandler
+    public void onMythicDisable(org.bukkit.event.server.PluginDisableEvent event) {
+        if ("MythicMobs".equals(event.getPlugin().getName())) MythicMobsSupport.disconnect();
+    }
+
     private void reloadEverything(CommandSender sender) {
         boolean admin = perm(sender, "admin");
         boolean dev = perm(sender, "dev");
@@ -1548,7 +1667,7 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
             return;
         }
         try {
-            loadConfigurationFromDisk(admin, dev);
+            loadConfigurationFromDisk(admin, true);
             if (admin) {
                 sender.sendMessage("§a已重载配置：" + new File(getDataFolder(), "config.yml").getAbsolutePath());
                 sender.sendMessage("§7下次开局的首领血量：" + configuredBossHealth());
@@ -1563,19 +1682,54 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         }
     }
 
+    private void deleteGenerated(CommandSender sender, String id) {
+        if (!requireAdmin(sender)) { return; }
+        try {
+            var doc = DungeonFiles.load(getDataFolder()).documents().get(id.toLowerCase(Locale.ROOT));
+            if (doc == null || !doc.generated() || !doc.enabled()) {
+                sender.sendMessage("§c当前副本定义已变化，或仍使用旧格式。请重载，旧格式可先用 /nwd migrate。");
+                return;
+            }
+            var disabled = SafeYaml.parse(doc.yaml().saveToString(), doc.file().getName());
+            disabled.set("enabled", false);
+            String revision = SafeYaml.saveVersioned(doc.file(), disabled, doc.revision());
+            try {
+                loadConfigurationFromDisk(true, true);
+            } catch (RuntimeException failure) {
+                SafeYaml.save(doc.file(), doc.yaml(), revision);
+                throw failure;
+            }
+            sender.sendMessage("§a已删除副本「" + doc.id() + "」。配置保留，设回 enabled: true 可恢复。");
+        } catch (SafeYaml.Problem failure) {
+            sender.sendMessage("§c删除失败：" + failure.getMessage());
+            getLogger().warning(failure.getMessage());
+        }
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         // /dungeon = /nwd = /nwmdungeon，三个名字完全等价；按**子命令名**分发。
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("api")) {
+            sender.sendMessage(DungeonTools.command(this, perm(sender, "dev") || perm(sender, "admin"), args));
+            return true;
+        }
+        if (sub.equals("delete") && args.length >= 2) {
+            String id = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+            if (tier(id) != null) {
+                deleteGenerated(sender, id);
+                return true;
+            }
+        }
         // 只属于自建副本工具的（没有重名，直接转过去）
         if (sub.equals("edit") || sub.equals("new") || sub.equals("delete")
                 || sub.equals("end") || sub.equals("doctor")) {
             return devCommands.handle(sender, args);
         }
-        // 两边同名的 test / spawn：参数是内置难度名就走内置，否则当自建副本名
-        if ((sub.equals("test") || sub.equals("spawn"))
-                && !(args.length >= 2 && tier(args[1]) != null)
-                && sender instanceof Player) {
+        // 同一个副本 ID 按其地图来源分发；控制台也能测试指定的模板地图。
+        if ((sub.equals("test") || sub.equals("spawn")) && args.length >= 2
+                && tier(args[1]) == null
+                && (sender instanceof Player || dungeonRegistry.find(args[1]) != null)) {
             return devCommands.handle(sender, args);
         }
         if (sub.equals("reload")) {
@@ -1623,6 +1777,7 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                     return true;
                 }
                 if (instances.byPlayer(player.getUniqueId()) == null) {
+                    if (playerRecovery.restore(player, true) != PlayerRecovery.Result.NONE) { return true; }
                     player.sendMessage(instances.restoreMode(player)
                             ? "§7你不在副本里，已把你切回原来的游戏模式。"
                             : "§7你不在副本里。");
@@ -1638,7 +1793,7 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                     sender.sendMessage("§c副本世界还没准备好。");
                     return true;
                 }
-                String tierId = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "iron";
+                String tierId = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : defaultGeneratedId();
                 if (tier(tierId) == null) {
                     sender.sendMessage("§c未知难度，可选：" + String.join(", ", tiers.keySet()));
                     return true;
@@ -1688,7 +1843,7 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                     sender.sendMessage("§c副本世界还没准备好。");
                     return true;
                 }
-                String tierId = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "iron";
+                String tierId = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : defaultGeneratedId();
                 if (tier(tierId) == null) {
                     sender.sendMessage("§c未知难度，可选：" + String.join(", ", tiers.keySet()));
                     return true;
@@ -1786,8 +1941,16 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
                     return true;
                 }
                 player.sendMessage("§5[副本]§r 你的体力：" + stamina.describe(player));
-                player.sendMessage("§7每次进本消耗：普通 " + staminaCostFor("iron")
-                        + " / 困难 " + staminaCostFor("gold") + " / 噩梦 " + staminaCostFor("diamond"));
+                List<String> costs = new ArrayList<>();
+                for (Tier tier : tiers.values()) {
+                    costs.add(tier.display() + " §7" + staminaCostFor(tier.id()));
+                }
+                for (DungeonDef def : dungeonRegistry.all()) {
+                    if (def.worldEnabled) {
+                        costs.add(def.coloredDisplay() + " §7" + (stamina.enabled() ? def.staminaCost : 0));
+                    }
+                }
+                if (!costs.isEmpty()) { player.sendMessage("§7每次进本消耗：" + String.join(" / ", costs)); }
             }
             case "locate" -> {
                 if (!(sender instanceof Player player)) {
@@ -1895,9 +2058,12 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
 
     /** 把玩家送进内置副本的槽位（自建副本走 InstanceWorlds，不用这一条）。 */
     private boolean sendInto(Instances.Slot slot, Player player, String label) {
+        if (!playerRecovery.capture(player)) { return false; }
         slot.modeOf.put(player.getUniqueId(), player.getGameMode());
         instances.rememberMode(player, player.getGameMode());
         player.setGameMode(GameMode.ADVENTURE);
+        player.setFlying(false);
+        player.setAllowFlight(false);
         if (!player.teleport(slot.spawn)) { return false; }
         player.playSound(player.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, 1f, 1f);
         player.sendMessage("§5[副本]§r 进入 " + label + " §r副本，限时 " + slot.limitMinutes + " 分钟。");
@@ -1914,6 +2080,13 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         // 三个名字共用一个命令树，第一层给两边的并集
+        if (args.length == 2 && args[0].equalsIgnoreCase("delete")) {
+            Set<String> ids = new LinkedHashSet<>();
+            if (perm(sender, "admin")) { ids.addAll(tiers.keySet()); }
+            if (perm(sender, "dev")) { ids.addAll(dungeonRegistry.names()); }
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return ids.stream().filter(id -> id.toLowerCase(Locale.ROOT).startsWith(prefix)).toList();
+        }
         if (perm(sender, "dev") && args.length >= 2) {
             String sub0 = args[0].toLowerCase(Locale.ROOT);
             if (sub0.equals("new") || sub0.equals("edit") || sub0.equals("delete")
@@ -1925,14 +2098,19 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
             String prefix = args[0].toLowerCase(Locale.ROOT);
             List<String> all = new ArrayList<>(Arrays.asList("spawn", "test", "leave", "list",
                     "locate", "tp", "release", "stamina", "help", "reload", "migrate"));
+            if (perm(sender, "dev") || perm(sender, "admin")) all.add("api");
             if (perm(sender, "dev")) {
                 all.addAll(Arrays.asList("edit", "new", "delete", "end", "doctor"));
             }
             return all.stream().filter(s -> s.startsWith(prefix)).distinct()
                     .collect(Collectors.toList());
         }
-        if (args.length == 2 && args[0].equalsIgnoreCase("spawn")) {
-            return new ArrayList<>(tiers.keySet());
+        if (args.length == 2 && (args[0].equalsIgnoreCase("spawn") || args[0].equalsIgnoreCase("test"))) {
+            Set<String> ids = new LinkedHashSet<>();
+            if (perm(sender, "admin")) { ids.addAll(tiers.keySet()); }
+            if (perm(sender, "dev")) { ids.addAll(dungeonRegistry.names()); }
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return ids.stream().filter(id -> id.toLowerCase(Locale.ROOT).startsWith(prefix)).toList();
         }
         if (args.length == 2 && args[0].equalsIgnoreCase("help")) {
             return Arrays.stream(new String[]{"1", "2"}).collect(Collectors.toList());
@@ -1946,7 +2124,13 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
         return id == null ? null : tiers.get(id.toLowerCase(Locale.ROOT));
     }
 
+    private String defaultGeneratedId() {
+        return tiers.containsKey("iron") ? "iron" : tiers.keySet().stream().findFirst().orElse("");
+    }
+
     /** 掉落表（含每个副本的随机附魔池）；`/dungeon reload` 会换成新实例，别缓存它。 */
+    public PlayerRewards playerRewards() { return playerRewards; }
+
     public LootTables lootTables() {
         return lootTables;
     }
@@ -1966,6 +2150,9 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
     }
     public boolean writeDungeonLoot(String id, String key, List<Map<String, Object>> entries) { return dungeonRegistry.saveLoot(id, key, entries); }
     public File lootConfigFile(String id) { return dungeonRegistry.lootFile(id); }
+    public String lootConfigRevision(String id) {
+        return dungeonRegistry == null ? SafeYaml.revision(lootConfigFile(id)) : dungeonRegistry.lootRevision(id);
+    }
 
     public String instanceWorldName() {
         return instanceWorld;
@@ -1985,6 +2172,10 @@ public final class NWNDungeon extends JavaPlugin implements Listener, CommandExe
 
     public int recycleMinutes() {
         return recycleMinutes;
+    }
+
+    public long recycleDelayMillis() {
+        return recycleMinutes() * 60_000L;
     }
 
     public Stamina stamina() {

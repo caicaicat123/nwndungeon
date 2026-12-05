@@ -205,8 +205,8 @@ public final class SelfTest {
         // 9. 入口登记（真 NBT 存储，不是纯字符串）：写进区块 PDC → 从门查 → 从开关反查 → 破坏作废
         allOk &= entranceChecks(report);
 
-        // 11. 死亡归属判定（"首领自己消失却被当成通关"那类问题的核心）
-        allOk &= killJudgmentChecks(report);
+        // 11. 首领落脚点检查
+        allOk &= bossFootingChecks(report);
 
         // 12. 区块票据（玩家走慢时远处的怪会不会被卸载）
         allOk &= chunkTicketChecks(report);
@@ -560,19 +560,8 @@ public final class SelfTest {
         return allOk;
     }
 
-    /**
-     * 死亡归属判定自检：**这只怪的死，算不算玩家打赢的？**
-     *
-     * <p>对应玩家报的「boss 自己消失，然后直接进结算」：以前任何死亡事件都被当成通关。
-     * 现在规则是"玩家打过它（30 秒内）才算"，所以这里验三件事：
-     * <ol>
-     *   <li>悬空处刷首领能不能自动找到 / 铺出落脚点（不让它一出来就掉出世界）；</li>
-     *   <li>**没有任何玩家碰过**的怪死了 → 不算玩家击杀（这就是修掉的那条 bug）；</li>
-     *   <li>有玩家打过、随后死于环境 → **仍算玩家击杀**（打进岩浆 / 打落虚空）。</li>
-     * </ol>
-     * 第 3 条需要一名在线玩家，没有就跳过并说明。
-     */
-    private boolean killJudgmentChecks(List<String> report) {
+    /** 检查悬空标记和附近有安全地板的标记。 */
+    private boolean bossFootingChecks(List<String> report) {
         boolean allOk = true;
         String worldName = Names.TEMPLATE_PREFIX + "zzselfkill";
         cleanupQuietly(worldName);
@@ -604,33 +593,6 @@ public final class SelfTest {
                             + ground.getType() + "）",
                     "★ 悬空处没给出落脚点（脚下是 " + ground.getType() + "）—— 首领会掉出世界");
 
-            // ② 没有玩家参与的死 → 不算玩家击杀
-            org.bukkit.entity.LivingEntity lonely =
-                    (org.bukkit.entity.LivingEntity) world.spawnEntity(safe,
-                            org.bukkit.entity.EntityType.ZOMBIE);
-            lonely.setHealth(0);
-            allOk &= line(report, !PlayerHits.countsAsPlayerKill(lonely),
-                    "★ 没有任何玩家碰过的怪死了 → 不算玩家击杀（这就是 boss 自己消失却结算的成因）",
-                    "★ 没人碰过的怪死了却被算成玩家击杀");
-
-            // ③ 有玩家打过、随后死于环境 → 仍算玩家击杀
-            List<Player> online = new ArrayList<>(Bukkit.getOnlinePlayers());
-            if (online.isEmpty()) {
-                report.add("§7[说明] §r「被玩家打过的怪死于环境仍算击杀」这一条需要一名在线玩家，"
-                        + "本次跳过（有人在线时重跑 §f/nwd doctor§r 就能验）");
-            } else {
-                Player someone = online.get(0);
-                org.bukkit.entity.LivingEntity hit =
-                        (org.bukkit.entity.LivingEntity) world.spawnEntity(safe,
-                                org.bukkit.entity.EntityType.ZOMBIE);
-                PlayerHits.record(hit, someone);
-                hit.setHealth(0);
-                allOk &= line(report, PlayerHits.countsAsPlayerKill(hit),
-                        "★ 被玩家（" + someone.getName() + "）打过、随后死于环境 → 仍算玩家击杀"
-                                + "（打进岩浆 / 打落虚空走的就是这条）",
-                        "★ 被玩家打过却不算击杀");
-                PlayerHits.forget(hit);
-            }
         } finally {
             store.unload(world, false);
             WorldStore.deleteFolder(world.getWorldFolder());

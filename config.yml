@@ -65,7 +65,7 @@ instance:
   slots: 8
   # 槽位间距（格），越大越不容易互相看到
   slot-spacing: 600
-  # 玩家离线多久后回收他的槽位（分钟）
+  # 两种地图来源共用的离线保留时间（分钟），副本自身限时照常计时。
   empty-recycle-minutes: 5
 # 掉落表见 loot.yml
 

@@ -43,6 +43,7 @@ public final class DungeonDef {
     public int timeLimitMinutes = 20;
     public int staminaCost = 0;
     public int moneyReward = 0;
+    public int rewardDraws = 7;
     /** 同时最多几局：卡的是**内存与 tick**（每个加载中的实例世界都要载区块、跑实体），不是磁盘。 */
     public int maxConcurrentRuns = 8;
     /** 保存模板时超过这个体积就标红提醒（正常量级是几百 KB）。 */
@@ -166,6 +167,7 @@ public final class DungeonDef {
         def.timeLimitMinutes = Math.max(1, section.getInt("time-limit-minutes", 20));
         def.staminaCost = Math.max(0, section.getInt("stamina-cost", 0));
         def.moneyReward = Math.max(0, section.getInt("money-reward", 0));
+        def.rewardDraws = Math.max(1, Math.min(27, section.getInt("reward-draws", 7)));
         def.maxConcurrentRuns = Math.max(1, section.getInt("max-concurrent-runs", 8));
         def.warnWorldSizeMb = Math.max(1, section.getInt("warn-world-size-mb", 20));
         def.markers.readFrom(section.getConfigurationSection("markers"));

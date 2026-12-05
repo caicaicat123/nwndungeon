@@ -4,6 +4,9 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.UUID;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -23,7 +26,6 @@ import java.util.HashSet;
 public final class DungeonRegistry {
 
     /** 这几个名字被内置副本占了，自建副本不许用。 */
-    private static final Set<String> RESERVED = Set.of("iron", "gold", "diamond", "template");
 
     private final NWNDungeon plugin;
     private final File file;
@@ -35,6 +37,8 @@ public final class DungeonRegistry {
     private String fileRevision = SafeYaml.MISSING;
     private String registryRevision = SafeYaml.MISSING;
     private Map<String, DungeonFiles.Document> documents = new LinkedHashMap<>();
+    /** Generated sources share loot editing, but must never enter template save/delete loops. */
+    private Map<String, DungeonFiles.Document> generatedDocuments = new LinkedHashMap<>();
 
     public record Pending(YamlConfiguration yaml, YamlConfiguration registry,
                           Map<String, DungeonDef> definitions, String fileRevision, String registryRevision,
@@ -78,6 +82,7 @@ public final class DungeonRegistry {
         }
         Set<String> used = new LinkedHashSet<>();
         for (String name : root.getKeys(false)) {
+            if (snapshot.documents().containsKey(name.toLowerCase(Locale.ROOT))) { continue; }
             ConfigurationSection section = root.getConfigurationSection(name);
             if (section == null) {
                 throw new SafeYaml.Problem("副本定义不是键值表：" + name);
@@ -99,9 +104,8 @@ public final class DungeonRegistry {
         }
         Map<String, DungeonFiles.Document> sources = new LinkedHashMap<>();
         for (var doc : snapshot.documents().values()) {
-            if (doc.generated()) { continue; }
             sources.put(doc.id(), doc);
-            next.remove(doc.id());
+            if (doc.generated()) { continue; }
             if (!doc.enabled()) { continue; }
             DungeonDef def = DungeonDef.from(doc.id(), doc.legacy());
             String slug = nextRegistry.getString("dungeons." + doc.id() + ".slug");
@@ -126,7 +130,9 @@ public final class DungeonRegistry {
         dungeons.putAll(pending.definitions());
         fileRevision = pending.fileRevision();
         registryRevision = pending.registryRevision();
-        documents = new LinkedHashMap<>(pending.documents());
+        documents = new LinkedHashMap<>();
+        generatedDocuments = new LinkedHashMap<>();
+        pending.documents().forEach((id, doc) -> (doc.generated() ? generatedDocuments : documents).put(id, doc));
         log().info("自建副本 " + dungeons.size() + " 个："
                 + (dungeons.isEmpty() ? "（无）" : String.join("、", dungeons.keySet())));
     }
@@ -238,26 +244,60 @@ public final class DungeonRegistry {
             });
     }
 
+    /** Main-thread marker edits: preserve values if the mutation or synchronous save is rejected. */
+    public <T> T updateMarkers(DungeonDef def, java.util.function.Supplier<T> mutation) {
+        if (def == null || dungeons.get(def.name) != def) {
+            throw new SafeYaml.Problem("副本定义已变更，未修改标记；请重新打开编辑器");
+        }
+        YamlConfiguration previous = new YamlConfiguration();
+        def.markers.writeTo(previous);
+        try {
+            T result = mutation.get();
+            save();
+            return result;
+        } catch (RuntimeException failure) {
+            try { def.markers.readFrom(previous); }
+            catch (RuntimeException restore) { failure.addSuppressed(restore); }
+            throw failure;
+        }
+    }
+
     // ---------------------------------------------------------------- 查
 
     public File lootFile(String id) {
-        var doc = documents.get(id);
+        var doc = lootDocument(id);
         return doc == null ? new File(file.getParentFile(), "loot.yml") : doc.file();
     }
+    public String lootRevision(String id) {
+        var doc = lootDocument(id);
+        return doc == null ? SafeYaml.revision(new File(file.getParentFile(), "loot.yml")) : doc.revision();
+    }
+    private DungeonFiles.Document lootDocument(String id) {
+        for (var catalog : List.of(documents, generatedDocuments)) {
+            for (var doc : catalog.values()) { if (doc.id().equalsIgnoreCase(id)) { return doc; } }
+        }
+        return null;
+    }
     public boolean saveLoot(String id, String key, List<Map<String, Object>> entries) {
-        var doc = documents.get(id);
-        if (doc == null) { return false; }
-        if (!doc.enabled() || !dungeons.containsKey(id)) { throw new SafeYaml.Problem("副本已禁用或删除：" + id); }
         String path = switch (key) {
             case "supply-chest" -> "rewards.supply";
             case "reward-chest" -> "rewards.completion";
             default -> throw new SafeYaml.Problem("未知奖励栏目：" + key);
         };
+        var doc = lootDocument(id);
+        if (doc == null) {
+            if (DungeonFiles.load(file.getParentFile()).documents().containsKey(id.toLowerCase(Locale.ROOT))) {
+                throw new SafeYaml.Problem("副本配置来源已变化，请先重载再保存：" + id);
+            }
+            return false;
+        }
+        if (!doc.enabled() || (!doc.generated() && !dungeons.containsKey(doc.id()))) { throw new SafeYaml.Problem("副本已禁用或删除：" + id); }
         YamlConfiguration updated = SafeYaml.parse(doc.yaml().saveToString(), doc.file().getName());
         updated.set(path, entries);
         YamlConfiguration normalized = DungeonFiles.normalize(updated);
+        LootTables.validateOverlay(doc.id(), normalized, plugin != null && plugin.lootTables() != null && plugin.lootTables().personalCompletion(doc.id()));
         SafeYaml.save(doc.file(), updated, doc.revision());
-        documents.put(id, new DungeonFiles.Document(doc.file(), SafeYaml.revision(doc.file()), updated, normalized));
+        (doc.generated() ? generatedDocuments : documents).put(doc.id(), new DungeonFiles.Document(doc.file(), SafeYaml.revision(doc.file()), updated, normalized));
         return true;
     }
 
@@ -356,9 +396,6 @@ public final class DungeonRegistry {
         if (name.contains(":") || name.contains("/") || name.contains("\\")) {
             return "名字里不能有冒号或斜杠。";
         }
-        if (RESERVED.contains(name.toLowerCase(Locale.ROOT))) {
-            return "「" + name + "」被内置副本占用了，换个名字。";
-        }
         return null;
     }
 
@@ -367,7 +404,9 @@ public final class DungeonRegistry {
     /** 新建一个副本（只登记配置与世界名；模板世界要另外建）。已存在返回 null。 */
     public DungeonDef create(String rawName) {
         String name = rawName == null ? "" : rawName.trim();
-        if (dungeons.containsKey(name)) {
+        if (dungeons.keySet().stream().anyMatch(name::equalsIgnoreCase)
+                || generatedDocuments.keySet().stream().anyMatch(name::equalsIgnoreCase)
+                || (plugin != null && plugin.tier(name) != null)) {
             return null;
         }
         DungeonDef def = new DungeonDef(name);
@@ -420,32 +459,50 @@ public final class DungeonRegistry {
         if (def == null) {
             return false;
         }
+        if (store == null) { throw new SafeYaml.Problem("模板存储不可用，未删除副本"); }
         YamlConfiguration previousYaml = SafeYaml.parse(yaml.saveToString(), "删除前副本定义");
         YamlConfiguration previousRegistry = SafeYaml.parse(registry.saveToString(), "删除前登记");
+        Map<String, DungeonDef> previousDefinitions = new LinkedHashMap<>(dungeons);
+        Map<String, DungeonFiles.Document> previousDocuments = new LinkedHashMap<>(documents);
+        String previousFileRevision = fileRevision;
+        String previousRegistryRevision = registryRevision;
+        File template = store.templateFolder(def.slug);
+        File archived = null;
+        if (template.exists()) {
+            if (!template.isDirectory()) { throw new SafeYaml.Problem("模板路径不是目录，未删除副本：" + template); }
+            File graveyard = new File(store.templatesRoot().getParentFile(), "_deleted");
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new java.util.Date());
+            archived = new File(graveyard, def.slug + "-" + stamp + "-" + UUID.randomUUID());
+            try {
+                Files.createDirectories(graveyard.toPath());
+                // No REPLACE_EXISTING or ATOMIC_MOVE: an occupied destination must never be replaced.
+                Files.move(template.toPath(), archived.toPath());
+            } catch (IOException failure) {
+                throw new SafeYaml.Problem("模板未能移入回收站，未删除副本配置：" + failure.getMessage(), failure);
+            }
+        }
         dungeons.remove(def.name);
         yaml.set("dungeons." + def.name, null);
         registry.set("dungeons." + def.name, null);
         try { save(); }
-        catch (SafeYaml.Problem failure) {
-            dungeons.put(def.name, def);
+        catch (RuntimeException failure) {
+            dungeons.clear(); dungeons.putAll(previousDefinitions);
             yaml = previousYaml;
             registry = previousRegistry;
-            throw failure;
-        }
-        File template = store.templateFolder(def.slug);
-        if (template.isDirectory()) {
-            File graveyard = new File(store.templatesRoot().getParentFile(), "_deleted");
-            if (!graveyard.isDirectory()) {
-                graveyard.mkdirs();
+            documents = previousDocuments;
+            fileRevision = previousFileRevision;
+            registryRevision = previousRegistryRevision;
+            if (archived != null) {
+                try { Files.move(archived.toPath(), template.toPath()); }
+                catch (IOException restore) {
+                    failure.addSuppressed(restore);
+                    throw new SafeYaml.Problem("删除失败且模板未能回原位，原模板保留在回收目录，请核对：" + archived, failure);
+                }
             }
-            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new java.util.Date());
-            File target = new File(graveyard, def.slug + "-" + stamp);
-            if (!template.renameTo(target)) {
-                plugin.getLogger().warning("模板移进回收站失败：" + template);
-            } else {
-                plugin.getLogger().info("模板已移进 templates/_deleted/" + target.getName());
-            }
+            if (failure instanceof SafeYaml.Problem problem) { throw problem; }
+            throw new SafeYaml.Problem("删除副本失败，已尝试恢复模板与登记：" + failure.getMessage(), failure);
         }
+        if (archived != null) { plugin.getLogger().info("模板已移进 templates/_deleted/" + archived.getName()); }
         plugin.getLogger().info("已删除自建副本「" + def.name + "」");
         return true;
     }

@@ -85,6 +85,7 @@ public final class Markers {
 
     /** 进本落点；null = 用模板世界的出生点。 */
     public int[] start;
+    public float startYaw;
     /** 首领登场位置。 */
     public int[] boss;
     /** 通关后的出口门（就是"你放的那扇门"）。 */
@@ -152,6 +153,7 @@ public final class Markers {
 
     public void setStart(int[] pos) {
         start = pos;
+        startYaw = 0;
     }
 
     public void addSpawner(int[] pos, int stage, int wave) {
@@ -293,6 +295,7 @@ public final class Markers {
 
     public void clearAll() {
         start = null;
+        startYaw = 0;
         boss = null;
         exitDoor = null;
         exitDoorMaterial = null;
@@ -444,6 +447,8 @@ public final class Markers {
             return;
         }
         start = readPos(section.get("start"));
+        double yaw = section.getDouble("start-yaw");
+        startYaw = Double.isFinite(yaw) ? (float) (yaw % 360) : 0;
         boss = readPos(section.get("boss"));
         ConfigurationSection exit = section.getConfigurationSection("exit-door");
         if (exit != null) {
@@ -497,6 +502,7 @@ public final class Markers {
 
     public void writeTo(ConfigurationSection section) {
         section.set("start", start == null ? null : toList(start));
+        section.set("start-yaw", start == null || startYaw == 0 ? null : (double) startYaw);
         section.set("boss", boss == null ? null : toList(boss));
         if (exitDoor == null) {
             section.set("exit-door", null);

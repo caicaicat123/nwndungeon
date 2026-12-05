@@ -103,7 +103,6 @@ public final class MobRecovery {
             if (entity == null) { continue; }
             UUID current = entity.getUniqueId();
             if (!uuid.equals(current)) {
-                PlayerHits.forget(entities.get(uuid));
                 iterator.set(current);
                 entities.remove(uuid);
                 lastSeen.remove(uuid);

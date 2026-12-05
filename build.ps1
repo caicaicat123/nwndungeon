@@ -53,6 +53,8 @@ if (Test-Path (Join-Path $root 'party.yml')) {
 }
 
 $jar = Join-Path $dist ("nwndungeon-$version.jar")
+New-Item -ItemType Directory -Force -Path "$classes/docs" | Out-Null
+Copy-Item -LiteralPath "$root/CONFIG-V2.md","$root/dungeon-v2.schema.json" -Destination "$classes/docs"
 $before = if (Test-Path $jar) { (Get-Item $jar).LastWriteTime } else { $null }
 & "$jdk\jar.exe" --create --file $jar -C $classes .
 if ($LASTEXITCODE -ne 0) { throw '打包失败（jar 退出码 ' + $LASTEXITCODE + '）' }

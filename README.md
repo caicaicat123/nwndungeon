@@ -1,5 +1,7 @@
 # NWNDungeon — 随机副本入口
 
+> **1.5.3 预览版**：MythicMobs 神话怪物适配与 AI 辅助编写 YAML 关卡。详见 [1.5.3 预览发布说明](RELEASE-1.5.3.md)。推荐正式版仍为 1.5.1。
+
 当前正式版为 **1.5.1**（2026-10-24），包含新版配置与MythicMobs 5.x可选接入：内置和自建副本都可在波次及首领中引用神话怪。
 神话怪血量由MythicMobs管理，BossBar读取真实血量及动态上限；不会用副本配置回写神话怪血量。
 安装、升级与兼容边界见 [1.5.1发布说明](RELEASE-1.5.1.md)。下载：[GitHub Release](https://github.com/caicaicat123/nwndungeon/releases/tag/v1.5.1)。

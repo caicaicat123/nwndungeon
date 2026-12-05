@@ -15,6 +15,8 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -125,19 +127,24 @@ public final class Editor {
         }
         File folder = store.folderOf(worldName);
         if (folder.exists()) {
-            // 上一次没收拾干净：先卸掉，再挪进 templates/_recovered/（里面可能是别人搭了一半的活，不硬删）
+            // 未保存的旧搭建必须归档成功才能继续，不能把归档失败降级为删除。
+            if (!folder.isDirectory()) {
+                return "旧的编辑世界路径不是目录，已保留：" + folder.getName();
+            }
             World stale = Bukkit.getWorld(worldName);
-            if (stale != null) {
-                store.unload(stale, false);
+            if (stale != null && !store.unload(stale, false)) {
+                return "旧的编辑世界卸载失败，已保留目录，未打开编辑器：" + folder.getName();
             }
             File recovered = new File(store.templatesRoot().getParentFile(), "_recovered");
-            if (!recovered.isDirectory()) {
-                recovered.mkdirs();
-            }
             String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
-            File target = new File(recovered, folder.getName() + "-" + stamp);
-            if (!folder.renameTo(target) && !WorldStore.deleteFolder(folder)) {
-                return "旧的编辑世界文件夹既挪不动也删不掉：" + folder.getName();
+            File target = new File(recovered, folder.getName() + "-" + stamp + "-" + UUID.randomUUID());
+            try {
+                Files.createDirectories(recovered.toPath());
+                // 不替换已占用的归档路径；失败时原目录留待管理员备份。
+                Files.move(folder.toPath(), target.toPath());
+            } catch (IOException failure) {
+                plugin.getLogger().warning("旧编辑世界归档失败，已保留原目录：" + failure.getMessage());
+                return "旧的编辑世界归档失败，已保留目录，未打开编辑器：" + folder.getName();
             }
         }
         if (fromTemplate) {
@@ -224,8 +231,11 @@ public final class Editor {
         if (def == null) {
             return;
         }
-        def.markers.setStart(markPos(player));
-        registry.save();
+        registry.updateMarkers(def, () -> {
+            def.markers.setStart(markPos(player));
+            def.markers.startYaw = player.getLocation().getYaw();
+            return null;
+        });
         player.sendMessage("§a落点已记在 §f" + Markers.fmt(def.markers.start) + "§a。");
     }
 
@@ -237,8 +247,7 @@ public final class Editor {
             return;
         }
         int[] pos = markPos(player);
-        def.markers.addCheckpoint(pos, Markers.signatureOf(world, pos));
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.addCheckpoint(pos, Markers.signatureOf(world, pos)); return null; });
         player.sendMessage("§a检查点已记在 §f" + Markers.fmt(pos)
                 + "§a（脚下 3×3 已记账，拆掉任意一块这个检查点就失效）。");
     }
@@ -252,8 +261,7 @@ public final class Editor {
         int stage = clampStage(def, session.stage);
         int useWave = Math.max(1, wave);
         int[] pos = markPos(player);
-        def.markers.addSpawner(pos, stage, useWave);
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.addSpawner(pos, stage, useWave); return null; });
         player.sendMessage("§a刷怪点已记入 §f第 " + (stage + 1) + " 关 · 第 " + useWave + " 波§a："
                 + Markers.fmt(pos) + "（这一波现在有 "
                 + def.markers.spawnersAt(stage, useWave).size() + " 个点）");
@@ -271,8 +279,7 @@ public final class Editor {
                     + "§7想改就先把出口门删掉（面板里右键「出口门」）。");
             return false;
         }
-        def.markers.addGate(pos);
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.addGate(pos); return null; });
         player.sendMessage("§a关卡门已登记：§f" + block.getType() + "§a @ " + Markers.fmt(pos)
                 + "；之后标的刷怪点属于 §f第 " + def.markers.stageCount() + " 关§a。");
         return true;
@@ -302,8 +309,8 @@ public final class Editor {
                         + " 道门；用面板的「标记清单」看都在哪）");
                 return false;
             }
-            markers.removeGateByIndex(index);
-            registry.save();
+            int selected = index;
+            registry.updateMarkers(def, () -> { markers.removeGateByIndex(selected); return null; });
             player.sendMessage("§a已删除第 " + (index + 1) + " 道关卡门（" + Markers.fmt(pos) + "）。"
                     + "§7现在 " + markers.gates.size() + " 道门 / " + markers.stageCount()
                     + " 关，后面关卡的刷怪点已自动往前挪一位。");
@@ -316,8 +323,7 @@ public final class Editor {
             return false;
         }
         int[] pos = markers.gates.get(index).clone();
-        markers.removeGateByIndex(index);
-        registry.save();
+        registry.updateMarkers(def, () -> { markers.removeGateByIndex(index); return null; });
         player.sendMessage("§a已删除第 " + (index + 1) + " 道关卡门（" + Markers.fmt(pos) + "）。"
                 + "§7现在 " + markers.gates.size() + " 道门 / " + markers.stageCount() + " 关。");
         return true;
@@ -335,9 +341,11 @@ public final class Editor {
                     + "§7想改就先把那道关卡门删掉（面板里右键「关卡门」）。");
             return false;
         }
-        def.markers.exitDoor = pos;
-        def.markers.exitDoorMaterial = block.getType().name();
-        registry.save();
+        registry.updateMarkers(def, () -> {
+            def.markers.exitDoor = pos;
+            def.markers.exitDoorMaterial = block.getType().name();
+            return null;
+        });
         player.sendMessage("§a出口门已登记：§f" + block.getType() + "§a @ "
                 + Markers.fmt(def.markers.exitDoor) + "（通关后右键它就能离开）。");
         return true;
@@ -353,8 +361,7 @@ public final class Editor {
             player.sendMessage("§7本来就没标出口门。");
             return;
         }
-        def.markers.clearExitDoor();
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.clearExitDoor(); return null; });
         player.sendMessage("§a已清掉出口门标记。§7没标的话，通关时会在首领位放一扇默认木门兜底。");
     }
 
@@ -364,8 +371,7 @@ public final class Editor {
         if (def == null) {
             return;
         }
-        def.markers.boss = markPos(player);
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.boss = markPos(player); return null; });
         player.sendMessage("§a首领位已记在 §f" + Markers.fmt(def.markers.boss) + "§a。");
     }
 
@@ -377,8 +383,7 @@ public final class Editor {
         }
         int stage = clampStage(def, session.stage);
         int[] pos = Markers.of(block.getLocation());
-        def.markers.addChest(pos, kind, stage);
-        registry.save();
+        registry.updateMarkers(def, () -> { def.markers.addChest(pos, kind, stage); return null; });
         player.sendMessage("§a" + ("reward".equalsIgnoreCase(kind) ? "奖励箱" : "补给箱")
                 + "已登记 @ " + Markers.fmt(pos) + "§a（第 " + (stage + 1) + " 关）");
         return true;
@@ -459,9 +464,8 @@ public final class Editor {
         if (block.getState() instanceof org.bukkit.block.Container
                 || block.getType() == Material.CHEST
                 || block.getType() == Material.TRAPPED_CHEST) {
-            int removed = def.markers.removeChestAt(pos);
-            if (removed > 0) {
-                registry.save();
+            if (def.markers.chests.stream().anyMatch(chest -> Markers.same(chest.pos, pos))) {
+                int removed = registry.updateMarkers(def, () -> def.markers.removeChestAt(pos));
                 player.sendMessage("§5[编辑器]§r §c这个箱子有 " + removed
                         + " 条箱子标记，已经跟着删掉了（" + Markers.fmt(pos) + "）。");
             }
@@ -869,22 +873,63 @@ public final class Editor {
 
     /** 保存：落盘 → 卸载 → 备份旧模板 → 把临时世界搬成模板。 */
     public boolean save(Player player, Session session) {
+        if (session == null || sessions.get(player.getUniqueId()) != session) {
+            player.sendMessage("§c编辑会话已变更，未保存；请重新打开编辑器。");
+            return false;
+        }
         DungeonDef def = registry.get(session.dungeonName);
         if (def == null) {
             player.sendMessage("§c这个副本的配置已经不在了。");
             return false;
         }
+        if (!session.slug.equals(def.slug)) {
+            player.sendMessage("§c副本世界配置已变更，未保存；原编辑世界与模板已保留。");
+            return false;
+        }
         World world = Bukkit.getWorld(session.worldName);
         File folder = world != null ? world.getWorldFolder() : store.folderOf(session.worldName);
-        if (world != null) {
-            world.save();
-            store.unload(world, true);
-        }
         if (!WorldStore.looksLikeWorld(folder)) {
-            player.sendMessage("§c世界文件夹不见了，没法保存：" + folder);
+            player.sendMessage("§c编辑世界文件夹不见了，未保存：" + folder);
             return false;
         }
         File template = store.templateFolder(def.slug);
+        if (template.exists() && !template.isDirectory()) {
+            player.sendMessage("§c模板路径不是目录，未保存；原路径已保留。");
+            return false;
+        }
+        Location previous = player.getLocation().clone();
+        boolean moved = world != null && player.getWorld() == world;
+        if (world != null && world.getPlayers().stream()
+                .anyMatch(other -> !other.getUniqueId().equals(player.getUniqueId()))) {
+            player.sendMessage("§c编辑世界里还有其他玩家，未保存；请先让他们离开。");
+            return false;
+        }
+        if (moved && (session.back == null || session.back.getWorld() == null
+                || session.back.getWorld() == world
+                || Bukkit.getWorld(session.back.getWorld().getUID()) != session.back.getWorld())) {
+            player.sendMessage("§c返回位置不可用，未保存；编辑世界与会话已保留。");
+            return false;
+        }
+        // 先完成既有配置版本校验与保存，拒绝时不能先替换模板。
+        try { registry.save(); }
+        catch (SafeYaml.Problem failure) {
+            player.sendMessage("§c配置未保存，模板未替换。" + failure.getMessage());
+            return false;
+        }
+        if (moved && !player.teleport(session.back)) {
+            player.sendMessage("§c离开编辑世界的传送被拒绝，未保存；会话已保留。");
+            return false;
+        }
+        if (world != null) {
+            world.save();
+            if (!store.unload(world, true)) {
+                if (moved && !player.teleport(previous)) {
+                    player.sendMessage("§e未能返回编辑位置；会话与搭建仍保留，可用时钟重试保存。");
+                }
+                player.sendMessage("§c编辑世界卸载失败，未保存模板；目录与会话已保留。");
+                return false;
+            }
+        }
         if (template.isDirectory()) {
             File backupRoot = new File(store.templatesRoot().getParentFile(), "_backup");
             if (!backupRoot.isDirectory()) {
@@ -908,8 +953,6 @@ public final class Editor {
             player.sendMessage("§7（这次是用「复制」保存的：临时世界还占着文件句柄，"
                     + "已记进待删清单，下次启动会自动清掉）");
         }
-        registry.save();
-
         long bytes = WorldStore.sizeOf(template);
         player.sendMessage("§a已保存模板「" + def.coloredDisplay() + "§a」："
                 + WorldStore.describeSize(template));
@@ -924,10 +967,42 @@ public final class Editor {
 
     /** 放弃：卸载并删掉临时世界，模板原样不动。 */
     public void cancel(Player player, Session session) {
+        if (session == null || sessions.get(player.getUniqueId()) != session) {
+            player.sendMessage("§c编辑会话已变更，未放弃；请重新打开编辑器。");
+            return;
+        }
         World world = Bukkit.getWorld(session.worldName);
         File folder = world != null ? world.getWorldFolder() : store.folderOf(session.worldName);
+        if (folder.exists() && !folder.isDirectory()) {
+            player.sendMessage("§c编辑世界路径不是目录，未放弃；原路径已保留。");
+            return;
+        }
         if (world != null) {
-            store.unload(world, false);
+            if (world.getPlayers().stream().anyMatch(other -> !other.getUniqueId().equals(player.getUniqueId()))) {
+                player.sendMessage("§c编辑世界里还有其他玩家，未放弃；请先让他们离开。");
+                return;
+            }
+            Location previous = player.getLocation().clone();
+            boolean moved = player.getWorld() == world;
+            if (moved) {
+                Location back = session.back;
+                if (back == null || back.getWorld() == null || back.getWorld() == world
+                        || Bukkit.getWorld(back.getWorld().getUID()) != back.getWorld()) {
+                    player.sendMessage("§c返回位置不可用，未放弃；编辑世界与会话已保留。");
+                    return;
+                }
+                if (!player.teleport(back)) {
+                    player.sendMessage("§c离开编辑世界的传送被拒绝，未放弃；请稍后重试。");
+                    return;
+                }
+            }
+            if (!store.unload(world, false)) {
+                if (moved && !player.teleport(previous)) {
+                    player.sendMessage("§e未能返回编辑位置；编辑世界与会话仍保留，可用时钟重试。");
+                }
+                player.sendMessage("§c编辑世界卸载失败，未放弃；目录与会话已保留。");
+                return;
+            }
         }
         if (!WorldStore.deleteFolder(folder)) {
             plugin.addPendingDelete(folder);

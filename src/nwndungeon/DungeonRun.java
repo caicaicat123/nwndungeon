@@ -10,12 +10,15 @@ import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.Chest;
+import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.type.Door;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Phantom;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -46,7 +49,7 @@ import java.util.UUID;
  * <ul>
  *   <li><b>分段</b>：关卡数 = 关卡门数 + 1，第 {@code gates.get(i)} 道门是"第 i 关的出口门"，
  *       最后一关是首领区（没有关卡门，用出口门）。</li>
- *   <li><b>清完当前关才解锁下一关，玩家接近下一关才开始刷怪</b>，不提前启动后面的房间。</li>
+ *   <li><b>清完当前关解锁关卡门，玩家开门并跨过门槛后开始下一关。</b></li>
  *   <li><b>关卡门由插件控制开合</b>：没清场时每 tick 强制关上 + 取消玩家的右键
  *       （只靠"每秒关一次"拦不住 —— 门是瞬开的，那一秒足够挤过去）。</li>
  *   <li><b>首领必须"确认击杀"</b>：沿用 v1.4.13 的判定（收到死亡事件才算），找不回就原地补刷（上限 3 次），
@@ -59,8 +62,6 @@ public final class DungeonRun {
     /** 一波清完到下一波刷出的间隔（tick）；与内置副本保持一致。 */
     private static final long WAVE_DELAY_TICKS = 60L;
     /** 在"已加载的区块里"连续查不到这么多秒才允许把这支怪从名单剔除（v1.4.13）。 */
-    /** 走到离本关第一个刷怪点多近就算到位（格）。 */
-    private static final double STAGE_START_RADIUS = 24.0;
     /** 名单空着超过这么久还没推进 → 判定卡死，强制推进（v1.4.13）。 */
     private static final long STUCK_ROOM_MS = 10_000L;
     /** 等下一波远超 3 秒（刷怪任务没跑成）→ 强制重刷（v1.4.13）。 */
@@ -76,6 +77,8 @@ public final class DungeonRun {
         public int deaths;
         /** 最近踩到的检查点（位置）。 */
         public Location checkpoint;
+        private Location gateCheckpoint;
+        private int checkpointGate = -1;
 
         PlayerInfo(Location entrance, org.bukkit.GameMode mode, boolean allowFlight) {
             this.entrance = entrance;
@@ -94,7 +97,7 @@ public final class DungeonRun {
         /** 与 {@link #waves} 平行：这一波的刷怪点。 */
         public final List<List<Location>> spots = new ArrayList<>();
         public boolean bossStage;
-        /** 这一关是否已经开始（走进这一关才刷怪，见 startStagesNearPlayers）。 */
+        /** 这一关是否已经开始。 */
         public boolean started;
         public boolean cleared;
         public int waveIndex;
@@ -117,6 +120,7 @@ public final class DungeonRun {
         public int bossRespawns;
         /** 结算这一关时要开的门；null = 没门（例如没标关卡门的单关副本）。 */
         public Location gate;
+        private BlockFace passage;
 
         Stage(int index) {
             this.index = index;
@@ -144,7 +148,10 @@ public final class DungeonRun {
     private final Random random = new Random();
     private final List<Stage> stages = new ArrayList<>();
     private final Map<UUID, PlayerInfo> players = new LinkedHashMap<>();
-    private final Set<UUID> rewarded = new HashSet<>();
+    private final UUID rewardRunId;
+    private final boolean personalCompletion;
+    private final List<LootEntry> personalItems;
+    private final LootSnapshot lootSnapshot;
 
     public final boolean manualHold;
     public final long startedAt = System.currentTimeMillis();
@@ -157,13 +164,28 @@ public final class DungeonRun {
     private final Map<UUID, Integer> staminaPaid = new HashMap<>();
     public long emptySince;
     private org.bukkit.boss.BossBar bar;
+    private Door exitBottom;
+    private Door exitTop;
 
     public DungeonRun(NWNDungeon plugin, DungeonDef def, World world, WorldStore store, boolean manualHold) {
+        this(plugin, def, world, store, manualHold, UUID.randomUUID(),
+                plugin != null && plugin.lootTables() != null ? plugin.lootTables().snapshot(def.name) : LootSnapshot.empty());
+    }
+
+    DungeonRun(NWNDungeon plugin, DungeonDef def, World world, WorldStore store, boolean manualHold,
+               UUID rewardRunId, LootSnapshot lootSnapshot) {
         this.plugin = plugin;
         this.def = def;
         this.world = world;
         this.store = store;
         this.manualHold = manualHold;
+        this.rewardRunId = rewardRunId;
+        this.lootSnapshot = lootSnapshot;
+        this.personalCompletion = lootSnapshot.personalCompletion();
+        this.personalItems = personalCompletion ? lootSnapshot.reward() : List.of();
+        if (personalCompletion && !plugin.playerRewards().reserve(rewardRunId, def.name)) {
+            throw new IllegalStateException("个人奖励存储不可用或结算容量不足");
+        }
     }
 
     public World world() {
@@ -215,6 +237,14 @@ public final class DungeonRun {
             bar.addPlayer(player);
         }
         return info;
+    }
+
+    public void reattach(Player player) {
+        emptySince = 0;
+        if (bar != null) {
+            bar.removePlayer(player);
+            bar.addPlayer(player);
+        }
     }
 
     public PlayerInfo untrack(UUID uuid) {
@@ -360,6 +390,7 @@ public final class DungeonRun {
             buildWaves(stage, markers);
             stages.add(stage);
         }
+        prepareExitDoor(stages.get(stages.size() - 1).gate);
         bar = Bukkit.createBossBar("§5副本", org.bukkit.boss.BarColor.PURPLE,
                 org.bukkit.boss.BarStyle.SEGMENTED_20);
         for (UUID uuid : players.keySet()) {
@@ -375,7 +406,6 @@ public final class DungeonRun {
         if (first.waveCount() == 0) {
             plugin.getLogger().warning("「" + def.name + "」第 1 关没有刷怪点，直接算清场");
             first.cleared = true;
-            openGate(first);
             advanceToNext(first);
         } else {
             first.started = true;   // 玩家就在落点，第一关立刻开打
@@ -454,8 +484,10 @@ public final class DungeonRun {
         if (parsed.size() != tokens) { throw new MobSpawner.Failure("阵容格式错误：" + spec); }
         for (WaveSpec.Item item : parsed) {
             String name = item.name();
-            boolean mythic = MythicMobsSupport.reference(name);
-            MobTemplate template = mythic ? null : plugin.mobTemplate(name.toLowerCase(Locale.ROOT));
+            String special = "CHICKEN_JOCKEY".equalsIgnoreCase(name) ? "__chicken_jockey"
+                    : "CHARGED_CREEPER".equalsIgnoreCase(name) ? "__charged_creeper" : null;
+            boolean mythic = special == null && MythicMobsSupport.reference(name);
+            MobTemplate template = mythic || special != null ? null : plugin.mobTemplate(name.toLowerCase(Locale.ROOT));
             EntityType type = template != null ? template.type() : MobSpawner.resolve(name);
             if (!MobSpawner.supported(type) || item.count() > MobSpawner.MAX_WAVE_SIZE
                     || types.size() + item.count() > MobSpawner.MAX_WAVE_SIZE) {
@@ -463,7 +495,7 @@ public final class DungeonRun {
             }
             for (int i = 0; i < item.count(); i++) {
                 types.add(type);
-                templates.add(mythic ? name : template == null ? null : template.id());
+                templates.add(special != null ? special : mythic ? name : template == null ? null : template.id());
             }
         }
     }
@@ -502,28 +534,30 @@ public final class DungeonRun {
         try {
             List<EntityType> types = stage.waves.get(waveIndex);
             List<String> templates = stage.templates.get(waveIndex);
-            List<Location> spots = stage.spots.get(waveIndex);
+            List<Location> spots = new ArrayList<>(stage.spots.get(waveIndex));
+            java.util.Collections.shuffle(spots, random);
             boolean bossWave = stage.bossStage && waveIndex == stage.waveCount() - 1;
 
-            if (types.isEmpty() && !bossWave) {
-                advanceWave(stage);
-                return;
-            }
             for (int i = 0; i < types.size(); i++) {
                 Location spot = spots.isEmpty()
                         ? fallbackSpot(stage)
                         : spots.get(i % spots.size());
                 keepAt(spot);
                 String templateId = templates.get(i);
-                boolean mythic = MythicMobsSupport.reference(templateId);
-                MobTemplate template = templateId == null || mythic ? null : plugin.mobTemplate(templateId);
+                boolean jockey = "__chicken_jockey".equals(templateId);
+                boolean charged = "__charged_creeper".equals(templateId);
+                boolean mythic = !jockey && !charged && MythicMobsSupport.reference(templateId);
+                MobTemplate template = templateId == null || mythic || jockey || charged
+                        ? null : plugin.mobTemplate(templateId);
                 java.util.function.Consumer<LivingEntity> configure = living -> {
                     if (template != null) {
                         template.apply(living);
                         plugin.tagMob(living, template.id());
                     }
                 };
-                LivingEntity entity = mythic ? MobSpawner.spawn(world, spot, templateId, null, point -> true)
+                LivingEntity entity = jockey ? MobSpawner.spawnChickenJockey(world, spot, configure)
+                        : charged ? MobSpawner.spawnChargedCreeper(world, spot, configure)
+                        : mythic ? MobSpawner.spawn(world, spot, templateId, null, point -> true)
                         : MobSpawner.spawn(world, spot, types.get(i), configure);
                 stage.mobs.add(entity.getUniqueId());
                 stage.entities.put(entity.getUniqueId(), entity);
@@ -545,6 +579,9 @@ public final class DungeonRun {
             fail("第 " + (stage.index + 1) + " 关第 " + (waveIndex + 1) + " 波生成失败：" + e.getMessage(), e);
         } finally {
             stage.spawning = false;
+        }
+        if (stage.mobs.isEmpty() && !(stage.bossStage && waveIndex == stage.waveCount() - 1 && !stage.bossKilled)) {
+            advanceWave(stage);
         }
     }
 
@@ -649,22 +686,23 @@ public final class DungeonRun {
         }
         stage.cleared = true;
         stage.emptySince = 0;
-        openGate(stage);
         grantChest(stage);
+        if (failure != null) return;
         if (stage.bossStage) {
+            boolean exitReady = revealExitDoor(stage.gate);
             completed = true;
-            announce("§5[副本]§r §a首领已被击败" + (def.markers.exitDoor != null
-                    ? "，出口门已经打开。" : "（没标出口门，用 /dungeon leave 离开）"));
+            announce("§5[副本]§r §a首领已被击败" + (exitReady
+                    ? "，出口门已经出现。" : "，可用 /dungeon leave 离开。"));
             showSummary();
         } else {
             announce("§5[副本]§r §a第 " + (stage.index + 1) + " 关已清空"
-                    + (stage.gate != null ? "，关卡门打开了。" : "。"));
+                    + (stage.gate != null ? "，关卡门已解锁，右键开门。" : "。"));
             advanceToNext(stage);
         }
         refreshBar();
     }
 
-    /** 清完一关就开门，并立刻开始下一关的第 1 波。 */
+    /** 清场后将下一关设为待进入。 */
     private void advanceToNext(Stage stage) {
         int next = stage.index + 1;
         if (next >= stages.size()) {
@@ -680,46 +718,44 @@ public final class DungeonRun {
             completeStage(nextStage);
             return;
         }
-        // 1.5.0-M7：**不再"清完就立刻刷下一关"**。
-        // 以前这行一执行，下一关的怪就出现在几百格外：玩家还在上一关慢慢打/捡东西时，
-        // 那些怪既不在模拟距离内（不 tick，看着不动），区块一卸载又会消失
-        // （插件看成"怪不见了"，首领那条路甚至直接结算）。
-        // 现在只"标记为待开始"，等玩家走进那一关的范围才刷（见 startStagesNearPlayers）。
         nextStage.started = false;
-        announce("§5[副本]§r §7第 " + (next + 1) + " 关已就绪：走进那一关就会开打。");
     }
 
-    /**
-     * "走进某一关才开始刷这一关的怪"（1.5.0-M7）。
-     *
-     * <p>改动原因见 {@link Dungeon#Room#started}：以前清完一关就立刻把下一关的怪刷出来，
-     * 玩家慢一点就出现"几百格外的怪不 tick / 被卸载 / 首领自己消失然后直接结算"。
-     */
-    private void startStagesNearPlayers() {
-        for (Stage stage : stages) {
-            if (stage.index != currentStage || stage.cleared || stage.started || stage.waveCount() == 0) {
-                continue;
-            }
-            Location anchor = stageAnchor(stage);
-            if (anchor == null) {
-                continue;
-            }
-            for (Player player : onlinePlayers()) {
-                if (!player.getWorld().equals(world) || player.isDead()
-                        || player.getGameMode() == org.bukkit.GameMode.SPECTATOR) {
-                    continue;
-                }
-                if (player.getLocation().distanceSquared(anchor)
-                        <= STAGE_START_RADIUS * STAGE_START_RADIUS) {
-                    stage.started = true;
-                    plugin.getLogger().info("「" + def.name + "」第 " + (stage.index + 1)
-                            + " 关：玩家已到位（" + player.getName() + "），开始刷怪");
-                    spawnWave(stage, 0);
-                    refreshBar();
-                    break;
-                }
-            }
+    public void onGateCrossing(Player player, Location from, Location to) {
+        PlayerInfo info = info(player.getUniqueId());
+        if (info == null || closed || failure != null || completed || player.isDead()
+                || player.getGameMode() == org.bukkit.GameMode.SPECTATOR
+                || !world.equals(from.getWorld()) || !world.equals(to.getWorld())) {
+            return;
         }
+        for (Stage stage : stages) {
+            if (stage.passage == null || !crossesGate(stage, from, to)) { continue; }
+            saveGateCheckpoint(player, info, stage, stage.passage);
+            Stage next = stages.get(stage.index + 1);
+            if (next.index == currentStage && !next.started && !next.cleared) {
+                next.started = true;
+                plugin.getLogger().info("「" + def.name + "」第 " + (next.index + 1)
+                        + " 关：" + player.getName() + " 已跨门，开始刷怪");
+                spawnWave(next, 0);
+            }
+            return;
+        }
+    }
+
+    private static boolean crossesGate(Stage stage, Location from, Location to) {
+        int before = gateDepth(stage, from);
+        int after = gateDepth(stage, to);
+        if (before < -2 || before > 0 || after < 1 || after > 3) { return false; }
+        if (Math.abs(from.getBlockY() - stage.gate.getBlockY()) > 1
+                || Math.abs(to.getBlockY() - stage.gate.getBlockY()) > 1) { return false; }
+        return stage.passage.getModX() == 0
+                ? from.getBlockX() == stage.gate.getBlockX() && to.getBlockX() == stage.gate.getBlockX()
+                : from.getBlockZ() == stage.gate.getBlockZ() && to.getBlockZ() == stage.gate.getBlockZ();
+    }
+
+    private static int gateDepth(Stage stage, Location point) {
+        return (point.getBlockX() - stage.gate.getBlockX()) * stage.passage.getModX()
+                + (point.getBlockZ() - stage.gate.getBlockZ()) * stage.passage.getModZ();
     }
 
     /** 这一关的"入口锚点"：第一个刷怪点，没有就用关卡门。 */
@@ -791,14 +827,102 @@ public final class DungeonRun {
         return true;
     }
 
-    private void openGate(Stage stage) {
-        if (stage.gate == null) {
-            return;
+    private void prepareExitDoor(Location gate) {
+        if (gate == null) { return; }
+        Block lower = gate.getBlock();
+        Block upper = lower.getRelative(BlockFace.UP);
+        if (lower.getBlockData() instanceof Door bottom && bottom.getHalf() == Bisected.Half.BOTTOM
+                && upper.getBlockData() instanceof Door top && top.getHalf() == Bisected.Half.TOP
+                && lower.getType() == upper.getType()) {
+            exitBottom = bottom;
+            exitTop = top;
+            upper.setType(Material.AIR, false);
+            lower.setType(Material.AIR, false);
         }
-        Block block = stage.gate.getBlock();
-        if (block.getBlockData() instanceof Door door && !door.isOpen()) {
-            door.setOpen(true);
-            block.setBlockData(door, false);
+    }
+
+    private boolean revealExitDoor(Location gate) {
+        if (gate == null || exitBottom == null || exitTop == null) { return false; }
+        Block lower = gate.getBlock();
+        Block upper = lower.getRelative(BlockFace.UP);
+        if (!lower.getType().isAir() || !upper.getType().isAir()) { return false; }
+        exitBottom.setOpen(false);
+        exitTop.setOpen(false);
+        lower.setBlockData(exitBottom, false);
+        upper.setBlockData(exitTop, false);
+        return true;
+    }
+
+    private static boolean setDoorOpen(Location gate, boolean open) {
+        if (gate == null) { return false; }
+        Block lower = gate.getBlock();
+        Block upper = lower.getRelative(BlockFace.UP);
+        if (!(lower.getBlockData() instanceof Door bottom) || bottom.getHalf() != Bisected.Half.BOTTOM
+                || !(upper.getBlockData() instanceof Door top) || top.getHalf() != Bisected.Half.TOP
+                || lower.getType() != upper.getType()) {
+            return false;
+        }
+        if (bottom.isOpen() != open) {
+            bottom.setOpen(open);
+            lower.setBlockData(bottom, false);
+        }
+        if (top.isOpen() != open) {
+            top.setOpen(open);
+            upper.setBlockData(top, false);
+        }
+        return true;
+    }
+
+    /** 接管已标记的关卡门右键，包括铁门和铜门。 */
+    public boolean interactGate(Player player, Location lower, boolean mainHand) {
+        PlayerInfo info = info(player.getUniqueId());
+        if (info == null) { return false; }
+        for (Stage stage : stages) {
+            if (stage.bossStage || !sameBlock(stage.gate, lower)) { continue; }
+            if (!mainHand || closed || failure != null || stage.passage != null
+                    || player.getGameMode() == org.bukkit.GameMode.SPECTATOR) { return true; }
+            if (!stage.cleared) {
+                player.sendMessage("§5[副本]§r §c这一关还没清完，门打不开。");
+                return true;
+            }
+            if (!(lower.getBlock().getBlockData() instanceof Door door) || !setDoorOpen(lower, true)) {
+                player.sendMessage("§5[副本]§r §c关卡门不完整，请联系管理员。");
+                return true;
+            }
+            BlockFace face = door.getFacing();
+            Location anchor = stageAnchor(stages.get(stage.index + 1));
+            double towardNext = (anchor.getX() - stage.gate.getX()) * face.getModX()
+                    + (anchor.getZ() - stage.gate.getZ()) * face.getModZ();
+            if (Math.abs(towardNext) < 0.5) {
+                Location opener = player.getLocation();
+                towardNext = (stage.gate.getX() - opener.getX()) * face.getModX()
+                        + (stage.gate.getZ() - opener.getZ()) * face.getModZ();
+            }
+            stage.passage = towardNext >= 0 ? face : face.getOppositeFace();
+            saveGateCheckpoint(player, info, stage, stage.passage.getOppositeFace());
+            world.playSound(lower, Sound.BLOCK_WOODEN_DOOR_OPEN, 1, 1);
+            return true;
+        }
+        return false;
+    }
+
+    private void saveGateCheckpoint(Player player, PlayerInfo info, Stage stage, BlockFace side) {
+        if (stage.index < info.checkpointGate) { return; }
+        Location gateSide = stage.gate.clone().add(side.getModX(), 0, side.getModZ());
+        Location safe = safeCheckpoint(gateSide);
+        if (safe == null || safe.equals(info.gateCheckpoint)) { return; }
+        info.checkpointGate = stage.index;
+        info.gateCheckpoint = safe;
+        info.checkpoint = null;
+        player.sendMessage("§5[副本]§r §a已记录第 " + (stage.index + 2) + " 关入口检查点。");
+    }
+
+    private Location safeCheckpoint(Location target) {
+        try {
+            return MobSpawner.findSafeSpot(world, target, 0.6, 1.8, point ->
+                    point.getBlockX() == target.getBlockX() && point.getBlockZ() == target.getBlockZ());
+        } catch (MobSpawner.Failure noFooting) {
+            return null;
         }
     }
 
@@ -840,17 +964,12 @@ public final class DungeonRun {
         return false;
     }
 
-    /** 没清场的门每 tick 强制关上（右键那一层由事件拦，这里是兜底）。 */
+    /** 已解锁的门等玩家开，玩家开过的门保持畅通。 */
     public void enforceGates() {
-        for (int i = currentStage; i < stages.size(); i++) {
-            Stage stage = stages.get(i);
-            if (stage.cleared || stage.gate == null) {
-                continue;
-            }
-            Block block = stage.gate.getBlock();
-            if (block.getBlockData() instanceof Door door && door.isOpen()) {
-                door.setOpen(false);
-                block.setBlockData(door, false);
+        for (Stage stage : stages) {
+            if (!stage.bossStage && stage.gate != null
+                    && world.isChunkLoaded(stage.gate.getBlockX() >> 4, stage.gate.getBlockZ() >> 4)) {
+                setDoorOpen(stage.gate, stage.passage != null);
             }
         }
     }
@@ -863,6 +982,10 @@ public final class DungeonRun {
     // ---------------------------------------------------------------- 箱子
 
     private void grantChest(Stage stage) {
+        if (stage.bossStage && personalCompletion) {
+            if (!plugin.playerRewards().award(rewardRunId, def.name, players.keySet(), personalItems, lootSnapshot)) fail("个人奖励无法安全记录");
+            return;
+        }
         for (Markers.Chest chest : def.markers.chests) {
             if (stage.bossStage != chest.isReward()) {
                 continue;
@@ -871,16 +994,16 @@ public final class DungeonRun {
                 continue;
             }
             String key = chest.isReward() ? "reward-chest" : "supply-chest";
-            if (!plugin.lootTables().configured(def.name, key)) {
+            if (!(chest.isReward() ? lootSnapshot.rewardConfigured() : lootSnapshot.supplyConfigured())) {
                 continue;   // 没配过这一栏就不放箱子（别塞一块兜底面包）
             }
             List<LootEntry> pool = chest.isReward()
-                    ? plugin.lootTables().reward(def.name) : plugin.lootTables().supply(def.name);
+                    ? lootSnapshot.reward() : lootSnapshot.supply();
             if (pool.isEmpty()) {
                 continue;
             }
             Map<Integer, ItemStack> loot = LootRoller.roll(random, pool,
-                    chest.isReward() ? 7 : 3, chest.isReward(), def.name, plugin);
+                    chest.isReward() ? def.rewardDraws : 3, chest.isReward(), def.name, plugin, lootSnapshot);
             Location location = toLocation(chest.pos);
             location.getBlock().setType(Material.CHEST, false);
             Bukkit.getScheduler().runTask(plugin, () -> LootRoller.writeChest(location, loot, plugin));
@@ -900,15 +1023,41 @@ public final class DungeonRun {
             return;
         }
         enforceGates();
-        startStagesNearPlayers();   // 走进某一关才开始刷（别提前把几百格外的怪刷出来）
         if (failure != null) { return; }
         pruneVanishedMobs();
         if (failure != null) { return; }
         checkBossStages();   // 首领关单独巡检：找回 / 补刷，别让它静默消失就结算
         if (failure != null) { return; }
         guardStuckStages();
+        if ("moonflight".equals(def.slug) && !completed && failure == null) {
+            updatePhantomTargets(stages.get(currentStage));
+        }
         tickCheckpoints();
         refreshBar();
+    }
+
+    private void updatePhantomTargets(Stage stage) {
+        List<Player> crew = onlinePlayers();
+        crew.removeIf(player -> !world.equals(player.getWorld()) || player.isDead()
+                || !player.isValid() || (player.getGameMode() != org.bukkit.GameMode.SURVIVAL
+                && player.getGameMode() != org.bukkit.GameMode.ADVENTURE));
+        for (LivingEntity entity : stage.entities.values()) {
+            if (!(entity instanceof Phantom phantom) || !phantom.isValid() || phantom.isDead()) continue;
+            if (MythicMobsSupport.managed(phantom)) continue;
+            LivingEntity current = phantom.getTarget();
+            if (current instanceof Player player && crew.contains(player)) continue;
+            Player nearest = null;
+            double best = Double.POSITIVE_INFINITY;
+            Location from = phantom.getLocation();
+            for (Player player : crew) {
+                double distance = from.distanceSquared(player.getLocation());
+                if (distance < best) {
+                    best = distance;
+                    nearest = player;
+                }
+            }
+            if (current != nearest) phantom.setTarget(nearest);
+        }
     }
 
     /** 先找回已卸载实体，确认缺失后有限恢复；名单不得因失踪而减少。 */
@@ -962,7 +1111,7 @@ public final class DungeonRun {
             }
             // 只剩首领、而它还没被"确认击杀"：绝不在这里强制推进（否则就是"boss 还在却结算"）。
             // 它的死活交给 checkBossStages。
-            if (stage.bossStage && !stage.bossKilled) {
+            if (stage.bossStage && stage.waveIndex == stage.waveCount() - 1 && !stage.bossKilled) {
                 stage.emptySince = 0;
                 continue;
             }
@@ -1019,11 +1168,14 @@ public final class DungeonRun {
                 if (!Markers.signatureMatches(world, checkpoint)) {
                     continue;   // 脚下方块被改过 → 这个检查点不算数
                 }
-                Location location = toLocation(checkpoint.pos);
+                Location location = checkpointLocation(checkpoint.pos);
                 if (player.getLocation().distanceSquared(location) > CHECKPOINT_RADIUS * CHECKPOINT_RADIUS) {
                     continue;
                 }
                 PlayerInfo info = entry.getValue();
+                if (info.checkpointGate >= 0 && gateDepth(stages.get(info.checkpointGate), location) < 1) {
+                    continue;
+                }
                 if (info.checkpoint == null || info.checkpoint.distanceSquared(location) > 0.1) {
                     info.checkpoint = location;
                     player.sendMessage("§5[副本]§r §a检查点已记录 §7(第 " + (i + 1) + " 个)");
@@ -1036,16 +1188,32 @@ public final class DungeonRun {
     public Location respawnFor(UUID uuid) {
         PlayerInfo info = players.get(uuid);
         if (info != null && info.checkpoint != null) {
-            return info.checkpoint;
+            for (Markers.Checkpoint checkpoint : def.markers.checkpoints) {
+                Location location = checkpointLocation(checkpoint.pos);
+                if (location.equals(info.checkpoint) && Markers.signatureMatches(world, checkpoint)) {
+                    return location;
+                }
+            }
+            info.checkpoint = null;
+        }
+        if (info != null && info.gateCheckpoint != null) {
+            Location safe = safeCheckpoint(info.gateCheckpoint);
+            if (safe != null) { return safe; }
         }
         return startLocation();
     }
 
     public Location startLocation() {
         if (def.markers.start != null) {
-            return toLocation(def.markers.start);
+            Location start = toLocation(def.markers.start);
+            start.setYaw(def.markers.startYaw);
+            return start;
         }
         return world.getSpawnLocation();
+    }
+
+    private Location checkpointLocation(int[] pos) {
+        return def.markers.start != null && Markers.same(pos, def.markers.start) ? startLocation() : toLocation(pos);
     }
 
     public void onPlayerDeath(Player player) {
@@ -1060,27 +1228,17 @@ public final class DungeonRun {
     /** 怪物死亡：推进它所属的那一关。返回 true = 这只怪属于本局。 */
     public boolean onMobDeath(LivingEntity entity) {
         if (closed || failure != null || completed) { return false; }
+        UUID uuid = entity.getUniqueId();
         for (Stage stage : stages) {
-            if (stage.mobs.remove(entity.getUniqueId())) {
-                stage.entities.remove(entity.getUniqueId());
-                stage.mobRecovery.remove(entity.getUniqueId());
+            if (stage.mobs.remove(uuid)) {
+                stage.entities.remove(uuid);
+                stage.mobRecovery.remove(uuid);
                 kills++;
-                stage.missingSeconds.remove(entity.getUniqueId());
-                stage.lastSeen.remove(entity.getUniqueId());
-                if (stage.bossId != null && stage.bossId.equals(entity.getUniqueId())) {
-                    // 首领"确认击杀"还要看**死因归属**：被玩家打死（含打进岩浆 / 打落虚空）才算赢；
-                    // 自己掉出世界、被别的插件清掉，不算通关，交给补刷。判定统一在 PlayerHits 里。
-                    boolean byPlayer = PlayerHits.countsAsPlayerKill(entity, players::containsKey);
-                    stage.bossKilled = byPlayer;
-                    if (byPlayer) {
-                        plugin.getLogger().info("首领确认击杀（第 " + (stage.index + 1) + " 关）："
-                                + PlayerHits.describe(entity));
-                    } else {
-                        plugin.getLogger().warning("首领**不算被玩家打死**（第 " + (stage.index + 1)
-                                + " 关）：" + PlayerHits.describe(entity)
-                                + " → 这一关不放行，交给补刷；反复出现请查首领房落脚点");
-                    }
-                    PlayerHits.forget(entity);
+                stage.missingSeconds.remove(uuid);
+                stage.lastSeen.remove(uuid);
+                if (uuid.equals(stage.bossId)) {
+                    stage.bossKilled = true;
+                    stage.bossEntity = null;
                 }
                 if (stage.mobs.isEmpty() && !stage.wavePending && !stage.cleared && !stage.spawning) {
                     advanceWave(stage);
@@ -1132,7 +1290,7 @@ public final class DungeonRun {
             bar.setProgress(1.0);
             return;
         }
-        if (target.bossStage && target.bossId != null) {
+        if (target.bossStage && !target.bossKilled && target.bossId != null) {
             try { MobHealth.updateBar(bar, stripColor(def.boss.name),
                     MobHealth.forBar(target.bossId, target.bossEntity), def.boss.health); }
             catch (MobSpawner.Failure e) { fail(e.getMessage(), e); }
@@ -1161,8 +1319,9 @@ public final class DungeonRun {
         for (Player player : onlinePlayers()) {
             PlayerInfo info = players.get(player.getUniqueId());
             int deaths = info == null ? 0 : info.deaths;
+            String rank = Instances.rank(def.timeLimitMinutes, elapsed, deaths);
             player.sendMessage("§5[副本]§r §a通关！用时 §f" + Instances.formatDuration(elapsed)
-                    + "§a，击杀 §f" + kills + "§a，死亡 §f" + deaths + "§a。");
+                    + "§a，击杀 §f" + kills + "§a，死亡 §f" + deaths + "§a，评级 §e" + rank + "§a。");
             if (def.moneyReward > 0) {
                 boolean paid = Bukkit.dispatchCommand(Bukkit.getConsoleSender(),
                         "eco give " + player.getName() + " " + def.moneyReward);
@@ -1174,21 +1333,22 @@ public final class DungeonRun {
                 }
             }
             player.playSound(player.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
-            player.openInventory(summary(player, elapsed, deaths));
+            player.openInventory(summary(player, elapsed, deaths, rank));
         }
     }
 
-    private Inventory summary(Player player, long elapsed, int deaths) {
+    private Inventory summary(Player player, long elapsed, int deaths, String rank) {
         SummaryHolder holder = new SummaryHolder();
-        Inventory inventory = Bukkit.createInventory(holder, 27, "§5副本结算 · " + def.name);
+        Inventory inventory = Bukkit.createInventory(holder, 27, "§5副本结算 · 评级 " + rank);
         holder.inventory = inventory;
         ItemStack filler = named(new ItemStack(Material.GRAY_STAINED_GLASS_PANE), "§8");
         for (int i = 0; i < inventory.getSize(); i++) {
             inventory.setItem(i, filler);
         }
-        inventory.setItem(4, named(new ItemStack(Material.NETHER_STAR), "§e通关",
+        inventory.setItem(4, named(new ItemStack(Instances.rankIcon(rank)), "§e评级 " + rank,
                 "§7副本 " + def.coloredDisplay(),
                 "§7用时 " + Instances.formatDuration(elapsed) + " / 限时 " + def.timeLimitMinutes + " 分"));
+        inventory.setItem(NWNDungeon.SUMMARY_CLOSE_SLOT, named(new ItemStack(Material.BARRIER), "§c关闭结算"));
         inventory.setItem(11, named(new ItemStack(Material.CLOCK), "§b用时",
                 "§f" + Instances.formatDuration(elapsed)));
         inventory.setItem(13, named(new ItemStack(Material.IRON_SWORD), "§c击杀",
@@ -1219,6 +1379,7 @@ public final class DungeonRun {
     public void cleanup() {
         if (closed) { return; }
         closed = true;
+        if (personalCompletion) { plugin.playerRewards().releaseReservation(rewardRunId); }
         if (failure != null) { staminaPaid.forEach((uuid, amount) -> plugin.stamina().refund(uuid, amount)); }
         staminaPaid.clear();
         releaseChunks();   // 先撤区块票据，再清怪、卸世界
@@ -1230,7 +1391,6 @@ public final class DungeonRun {
             if (stage.waveTask != null) { stage.waveTask.cancel(); stage.waveTask = null; }
             stage.wavePending = false;
             for (LivingEntity entity : stage.entities.values()) {
-                PlayerHits.forget(entity);
                 if (!entity.isDead()) { MythicMobsSupport.remove(entity); }
             }
             stage.entities.clear();

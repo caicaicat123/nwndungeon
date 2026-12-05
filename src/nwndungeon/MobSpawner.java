@@ -6,10 +6,14 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.entity.Chicken;
+import org.bukkit.entity.Creeper;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Flying;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Monster;
+import org.bukkit.entity.Zombie;
 import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.util.BoundingBox;
 
@@ -38,6 +42,8 @@ public final class MobSpawner {
 
     public static EntityType resolve(String name) {
         if (MythicMobsSupport.reference(name)) { return MythicMobsSupport.type(name); }
+        if ("CHICKEN_JOCKEY".equalsIgnoreCase(name)) { return EntityType.ZOMBIE; }
+        if ("CHARGED_CREEPER".equalsIgnoreCase(name)) { return EntityType.CREEPER; }
         try {
             EntityType type = EntityType.valueOf(name.trim().toUpperCase(java.util.Locale.ROOT));
             if (!supported(type)) { throw new IllegalArgumentException("非战斗怪物"); }
@@ -62,7 +68,7 @@ public final class MobSpawner {
             Location actual = created.getLocation();
             if (!created.isValid() || created.isDead() || created.getHealth() <= 0
                     || !world.equals(actual.getWorld()) || !inside.test(actual)
-                    || actual.distanceSquared(spot) > 36 || !clearBody(world, actual, created.getWidth(), created.getHeight())
+                    || actual.distanceSquared(spot) > 36 || !clearBody(world, actual, created.getWidth(), created.getHeight(), true)
                     || created.collidesAt(actual)) { throw new Failure("神话怪生成被取消或生成后位置/体型不安全：" + reference); }
             if (!MythicMobsSupport.managed(created)) { throw new Failure("神话怪未登记为活动实例：" + reference); }
             created.setPersistent(true);
@@ -80,12 +86,38 @@ public final class MobSpawner {
         return spawn(world, at, type, configure, point -> true);
     }
 
+    /** A baby zombie riding a chicken. The tracked enemy is the baby zombie; the chicken is its vehicle. */
+    public static LivingEntity spawnChickenJockey(World world, Location at, Consumer<LivingEntity> configure) {
+        LivingEntity rider = spawn(world, at, EntityType.ZOMBIE, configure, point -> true);
+        if (!(rider instanceof Zombie zombie)) {
+            throw new Failure("鸡骑士的骑手不是僵尸：" + rider.getType());
+        }
+        zombie.setBaby(true);
+        Chicken chicken = world.spawn(zombie.getLocation(), Chicken.class,
+                CreatureSpawnEvent.SpawnReason.CUSTOM, entity -> { });
+        chicken.setPersistent(true);
+        chicken.setRemoveWhenFarAway(false);
+        chicken.addPassenger(zombie);
+        return zombie;
+    }
+
+    /** A creeper with the lightning powered flag set; map explosion damage is disabled by the plugin. */
+    public static LivingEntity spawnChargedCreeper(World world, Location at, Consumer<LivingEntity> configure) {
+        LivingEntity entity = spawn(world, at, EntityType.CREEPER, configure, point -> true);
+        if (!(entity instanceof Creeper creeper)) {
+            throw new Failure("闪电苦力怕生成类型错误：" + entity.getType());
+        }
+        creeper.setPowered(true);
+        return creeper;
+    }
+
     public static LivingEntity spawn(World world, Location at, EntityType type,
                                       Consumer<LivingEntity> configure, Predicate<Location> inside) {
         if (!supported(type)) {
             throw new Failure("不支持的战斗怪物类型：" + type);
         }
         Class<? extends LivingEntity> clazz = type.getEntityClass().asSubclass(LivingEntity.class);
+        boolean aerial = Flying.class.isAssignableFrom(clazz);
         if (world.getDifficulty() == Difficulty.PEACEFUL && Monster.class.isAssignableFrom(clazz)) {
             throw new Failure("副本世界处于和平难度，不能生成 " + type);
         }
@@ -98,8 +130,12 @@ public final class MobSpawner {
             probe = world.createEntity(at, clazz);
             if (configure != null) { configure.accept(probe); }
             LivingEntity shape = probe;
-            Location spot = findSafeSpot(world, at, shape.getWidth(), shape.getHeight(),
-                    point -> inside.test(point) && !shape.collidesAt(point));
+            // 幻翼等飞行怪可以真正悬空生成，不再强行找一格地板；这才能让空战怪出现在航段中间。
+            Location spot = aerial
+                    ? findAirSpot(world, at, shape.getWidth(), shape.getHeight(),
+                            point -> inside.test(point) && !shape.collidesAt(point))
+                    : findSafeSpot(world, at, shape.getWidth(), shape.getHeight(),
+                            point -> inside.test(point) && !shape.collidesAt(point));
             // 必须保留原版生成初始化：false 会让骷髅无弓、凋灵骷髅无剑。
             // Bukkit 在原版初始化之后调用 consumer，自定义模板仍可覆盖装备。
             LivingEntity spawned = world.spawn(spot, clazz, CreatureSpawnEvent.SpawnReason.CUSTOM, true, entity -> {
@@ -110,7 +146,7 @@ public final class MobSpawner {
                     if (health != null) { configuredMaximum[0] = health.getValue(); }
                 }
                 // 原版初始化可能改变年龄或史莱姆尺寸，以最终体型复核，避免塞进墙里。
-                if (!clearBody(world, spot, entity.getWidth(), entity.getHeight()) || entity.collidesAt(spot)) {
+                if (!clearBody(world, spot, entity.getWidth(), entity.getHeight(), !aerial) || entity.collidesAt(spot)) {
                     throw new Failure("原版初始化后的怪物体型无法安全容纳：" + type);
                 }
                 entity.setPersistent(true);
@@ -119,13 +155,23 @@ public final class MobSpawner {
             if (spawned == null || !spawned.isValid() || spawned.isDead() || spawned.getHealth() <= 0) {
                 throw new Failure("生成被取消或怪物在生成时失效：" + type + " @ " + spot);
             }
+            // 生成监听器可能移动实体或修改体型/方块。登记前复核最终位置。
+            Location actual = spawned.getLocation();
+            if (!world.equals(actual.getWorld()) || !inside.test(actual)
+                    || actual.distanceSquared(spot) > 36
+                    || !clearBody(world, actual, spawned.getWidth(), spawned.getHeight(), !aerial)
+                    || spawned.collidesAt(actual)) {
+                throw new Failure("怪物生成后的落点或体型不安全：" + type + " @ " + actual);
+            }
+            spawned.setPersistent(true);
+            spawned.setRemoveWhenFarAway(false);
             // CreatureSpawnEvent 在配置回调之后触发，可能把首领属性重置回旧值。
             if (Double.isFinite(configuredMaximum[0]) && !MythicMobsSupport.managed(spawned)) {
                 MobHealth.apply(spawned, configuredMaximum[0]);
             }
             return spawned;
         } catch (RuntimeException | LinkageError e) {
-            if (created[0] != null) { created[0].remove(); }
+            if (created[0] != null) { MythicMobsSupport.remove(created[0]); }
             if (e instanceof Failure failure) { throw failure; }
             throw new Failure("生成 " + type + " 失败：" + e.getMessage(), e);
         } finally {
@@ -152,7 +198,7 @@ public final class MobSpawner {
                         if (y + height >= world.getMaxHeight() || !world.getWorldBorder().isInside(candidate)) {
                             continue;
                         }
-                        if (clearBody(world, candidate, width, height) && fits.test(candidate)) {
+                        if (clearBody(world, candidate, width, height, true) && fits.test(candidate)) {
                             return candidate;
                         }
                     }
@@ -163,15 +209,42 @@ public final class MobSpawner {
                 + at.getBlockY() + "," + at.getBlockZ());
     }
 
-    private static boolean clearBody(World world, Location at, double width, double height) {
+    /** 飞行怪专用：不要求脚下一格地板，只要求整个身体不穿墙、不碰液体。 */
+    public static Location findAirSpot(World world, Location at, double width, double height,
+                                       Predicate<Location> fits) {
+        for (int radius = 0; radius <= SEARCH_RADIUS; radius++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) { continue; }
+                    int x = at.getBlockX() + dx;
+                    int z = at.getBlockZ() + dz;
+                    for (int dy : HEIGHT_OFFSETS) {
+                        int y = at.getBlockY() + dy;
+                        if (y < world.getMinHeight() || y + height >= world.getMaxHeight()) { continue; }
+                        Location candidate = new Location(world, x + 0.5, y, z + 0.5);
+                        if (!world.getWorldBorder().isInside(candidate)) { continue; }
+                        if (clearBody(world, candidate, width, height, false) && fits.test(candidate)) {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+        throw new Failure("空中刷怪点周围没有净空：" + at.getBlockX() + ","
+                + at.getBlockY() + "," + at.getBlockZ());
+    }
+
+    private static boolean clearBody(World world, Location at, double width, double height, boolean requireFloor) {
         double half = Math.max(0.1, width / 2.0) - 0.001;
         BoundingBox body = new BoundingBox(at.getX() - half, at.getY() + 0.001, at.getZ() - half,
                 at.getX() + half, at.getY() + height - 0.001, at.getZ() + half);
         for (int x = (int) Math.floor(body.getMinX()); x <= (int) Math.floor(body.getMaxX()); x++) {
             for (int z = (int) Math.floor(body.getMinZ()); z <= (int) Math.floor(body.getMaxZ()); z++) {
-                Block support = world.getBlockAt(x, (int) Math.floor(at.getY() - 0.001), z);
-                if (!support.getType().isSolid() || dangerous(support.getType())
-                        || Math.abs(support.getBoundingBox().getMaxY() - at.getY()) > 0.01) { return false; }
+                if (requireFloor) {
+                    Block support = world.getBlockAt(x, (int) Math.floor(at.getY() - 0.001), z);
+                    if (!support.getType().isSolid() || dangerous(support.getType())
+                            || Math.abs(support.getBoundingBox().getMaxY() - at.getY()) > 0.01) { return false; }
+                }
                 for (int y = (int) Math.floor(body.getMinY()); y <= (int) Math.floor(body.getMaxY()); y++) {
                     Block block = world.getBlockAt(x, y, z);
                     if (block.isLiquid() || dangerous(block.getType())) { return false; }

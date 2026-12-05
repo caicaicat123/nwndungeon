@@ -1,131 +1,115 @@
-# 1.5.1 新版配置手册
+# NWNDungeon 1.5.3 配置与工具接口
 
-## 文件放在哪里
+## 先选地图，再配怪物
 
-```text
-plugins/NWNDungeon/
-  config.yml          # 全局入口生成、性能、体力与副本规则
-  dungeons/
-    iron.yml          # 一个文件定义一个副本
-    gold.yml
-    diamond.yml
-    mine.yml          # 自行添加的副本
-  mobs.yml            # 可选：本插件的自定义怪物模板
-  registry.yml        # 编辑器维护的地图名称映射，请保留
+每个副本使用一份 `plugins/NWNDungeon/dungeons/<id>.yml`。文件格式仍为 `schema-version: 2`。首次安装附带的 iron、gold、diamond 也是普通副本，可以编辑或禁用。升级不会把旧副本里的原版怪自动换成神话怪。
+
+| 要改的内容 | 文件或工具 |
+|---|---|
+| 房间、波次、首领、金币、掉落 | NWNDungeon/dungeons/<id>.yml |
+| 神话怪的血量、技能、装备、仇恨 | MythicMobs/Mobs/ 下的怪物定义及其引用的技能文件 |
+| 模板地图地形、出生点、门、刷怪点、存档点、出口 | /nwd edit 及保存的模板世界、markers |
+| 全局入口、体力、清理和性能 | NWNDungeon/config.yml |
+| NWNDungeon 自有怪物模板 | NWNDungeon/mobs.yml，用于模板地图 |
+| 旧服迁移 | /nwd migrate 会备份旧配置并转换，已有新版文件优先 |
+
+## 一份可照抄的神话怪副本
+
+先将这两只怪加入 MythicMobs 的 Mobs 目录，执行 `/mm reload`。内部 ID 区分大小写。
+
+```yaml
+LunarScout:
+  Type: SKELETON
+  Display: '巡月弓手'
+  Health: 40
+  Equipment:
+    - BOW HAND
+LunarCaptain:
+  Type: HUSK
+  Display: '月面卫队长'
+  Health: 160
+  Damage: 9
+  Skills:
+    - potion{type=SPEED;duration=100;level=1} @self ~onSpawn
 ```
 
-新安装直接生成新版默认文件。已有服停服替换JAR并启动后，执行`/nwd migrate`：先备份旧配置，再转换到`dungeons/`并重载。
-备份位于`config-backups/<时间>/`。旧文件不删除；同ID新版文件优先。重复转换不会覆盖已有新版文件。
-手工修改新版后用`/nwd reload`；已开始或准备中的局保留开局的关卡和首领设置，奖励按既有结算读取规则处理。
-
-`config.yml`中的`generation.chance: 400`仍表示每个符合条件的新区块有1/400概率尝试生成入口。
-抽中了生成机会，再按各可用入口的`entrance.weight`抽选。权重10、30、60时，权重10占10/100=10%；它不是固定10%。
-
-## 可直接使用的程序副本样例
-
-保存为`dungeons/mine.yml`。`kind: generated`使用程序生成地图；阵容可写原版类型或`MYTHIC:怪物ID`。
+然后保存下面的副本为 `NWNDungeon/dungeons/lunar_patrol.yml`。这个独立例子展示两种引用写法，可以与原版怪混编。
 
 ```yaml
 schema-version: 2
-id: mine                       # 唯一副本ID；修改ID会被视为另一个副本
-kind: generated                # generated=程序地图；template=编辑器自建地图
-name: '&6废弃矿洞'              # 副本显示名
-icon: IRON_BLOCK
-
+id: lunar_patrol
+kind: generated
+name: '&b月面巡逻队'
+icon: END_STONE
 entrance:
-  random-generation: true
-  worlds: [world]              # 留空列表表示服从全局世界名单
-  block: IRON_BLOCK            # 程序入口的难度标记方块
-  weight: 10                  # 10 / 所有可用入口权重之和；不是固定10%
-
+  random-generation: false       # 调试完成后可开启新区块随机入口
+  weight: 10                     # 相对权重，分母是当次所有可选入口的权重总和
 settings:
-  time-limit-minutes: 20
+  time-limit-minutes: 25
+  max-concurrent-runs: 1
   stamina-cost: 25
-  money-reward: 1000
-
+  money-reward: 2000
 rooms:
-  - id: 1                     # 从1开始，按顺序连续编号
-    name: '&e矿洞入口'          # 玩家进入这一关时，显示在屏幕上的Title
+  - id: 1
+    name: '&e前哨'                # 进关标题
     waves:
-      - mobs:                 # 第一波
-          ZOMBIE: 3
-          SKELETON: 2
-      - mobs:                 # 第二波
-          HUSK: 2
+      - mobs: {ZOMBIE: 2, 'MM:LunarScout': 2}
   - id: 2
-    name: '&c矿洞深处'
-    boss: true                # 只有最后一间房写true
-    waves:                    # 首领登场前的小怪波；直接出首领可写 waves: []
-      - mobs:
-          ZOMBIE: 2
-
+    name: '&c指挥舱'
+    boss: true
+    waves:
+      - mobs: {'MYTHIC:LunarScout': 2}
 boss:
-  type: HUSK
-  name: '&6矿洞监工'
-  guards:                     # 前置波清完后，与首领同时出现
-    ZOMBIE: 2
-
-  attributes:                 # 首领属性单独一栏
-    health: 160               # 生命值点数；20点=10颗心；支持小数
-    damage: 8                 # 基础攻击力，还会受武器与效果影响
-    movement-speed: 0.23
-    armor: 6
-    legacy-strength: false    # 迁移旧版时为true，保留原来的强度/抗性效果
-
-  equipment:                  # 首领装备与附魔单独一栏
-    mainhand:
-      item: IRON_AXE
-      enchants:
-        sharpness: 2
-    helmet:
-      item: IRON_HELMET
-  equipment-drop-chance: 0.0  # 装备掉落概率；0=不掉
-
+  type: 'MM:LunarCaptain'
+  guards: {'MM:LunarScout': 2}   # 与首领同时出场，全部清除后结算
 rewards:
-  supply:                     # 关卡补给池；空列表[]表示不放物品
-    - item: BREAD
-      weight: 3
-      min: 1
-      max: 3
-  completion:                 # 通关奖励池
-    - item: DIAMOND
-      weight: 1
-      min: 1
-      max: 2
-      chance: 0.3             # 30%概率进入本次候选池，之后仍参与weight抽取
+  supply-mode: independent
+  supply:
+    - {item: GOLDEN_CARROT, chance: 1, min: 8, max: 12}
+  completion-mode: shared
+  completion:
+    - {item: FIREWORK_ROCKET, weight: 4, min: 16, max: 32}
+    - {item: PHANTOM_MEMBRANE, weight: 1, min: 2, max: 4}
 ```
 
-一波最多256只，数量必须是正整数。名字、怪物ID可用引号包裹；Mythic的ID大小写必须一致，例如`'MYTHIC:MineGuard': 2`。
-空波次、错误编号、重复副本ID、错误血量或未知附魔会明确报错，不能偷偷变成默认配置。
-
-装备部位可用`mainhand`、`offhand`、`helmet`、`chestplate`、`leggings`、`boots`。
-未写的装备保留生成时的装备，因此骷髅仍拿弓；需要空手则明确填写`item: AIR`。
-除样例外，属性还支持`armor-toughness`和`knockback-resistance`。
-
-奖励保留原有共享箱子及抽取规则，本次配置升级不会改成每人独立奖励。未在副本文件填写的奖励栏目，可继续读取旧`loot.yml`作为兼容来源。
-
-## 自建地图与Mythic
-
-自建地图使用`kind: template`。建议先用编辑器新建和保存地图：编辑器已直接生成新版文件，并维护其中的`world`、`entrance`和`markers`信息。
-在该文件补上`rooms`与`boss`即可；`rooms`数量要与关卡门划分出的实际关数一致。不要用程序副本样例覆盖整份自建地图文件，否则会丢掉标记。
-自建地图的阵容还可引用`mobs.yml`中的模板名。分享配置时，配套的模板地图和名称映射也需要一起保留。
-
-神话首领示例：
+运行 `/nwd api check lunar_patrol` 核对磁盘文档与神话怪引用，再运行 `/nwd reload` 并新开一局。已有服只更新 JAR 时需要重启。未安装 MM 的服可以直接用原版类型，例如把首领改成以下配置，并将各波神话怪替换成 SKELETON。
 
 ```yaml
 boss:
-  type: 'MYTHIC:MineKing'
-  guards:
-    'MYTHIC:MineGuard': 2
+  type: HUSK
+  name: '&c卫队长'
+  guards: {SKELETON: 2}
+  attributes: {health: 160, damage: 9, armor: 6, legacy-strength: false}
+  equipment:
+    mainhand: {item: IRON_AXE, enchants: {SHARPNESS: 2}}
+  equipment-drop-chance: 0
 ```
 
-神话怪的血量、装备、技能在MythicMobs中配置，副本中的`boss.attributes`和`boss.equipment`不覆盖它。
-BossBar读取真实血量与动态上限。兼容范围和技能限制见[Mythic说明](RELEASE-1.5.1.md)。
+## 两种地图的配置规则
 
-## 禁用、编辑与回退
+- `generated` 按程序建图，`template` 使用编辑器保存的世界。两者的普通波、首领前置波、护卫和首领都接受 MM 引用。普通房间至少一波，每波最多 256 只。房间 ID 从 1 连续编号，只有末房写 `boss: true`，末房可用 `waves: []` 直接进入首领波。
+- 模板地图先用编辑器建图并保存，再改生成文件的 rooms、boss、rewards。保留 world、entrance、markers、地图文件与已有 registry.yml。每个普通波次需要相应刷怪点。出生朝向由 markers.start-yaw 控制，-90 朝东、90 朝西。
+- 神话怪使用 MM 5.x 的可战斗原版 Mob 载体。技能、仇恨、装备及血量在 MM 定义，血条读取实体实时生命值。插件追踪由波次登记的怪物。会删除、替换或跨世界传送本体的技能应单独测试，召唤物不会自动成为新的必杀目标。
+- 原版首领需要 boss.attributes.health。其余支持 damage、movement-speed、armor、armor-toughness、knockback-resistance、legacy-strength。装备槽是 mainhand、offhand、helmet、chestplate、leggings、boots；显式 AIR 清空指定槽。
+- 全局 generation.chance 为 400 时，每个符合条件的新区块有 1/400 机会尝试生成入口；抽中后才按各副本权重选取。模板地图自然入口还需要有效入口模板。
+- 通关金币由服内经济命令 eco give 发放。共享通关箱使用 weight 和 min/max，可重复抽取。chance 表示入选候选池的概率。个人通关奖励用 completion-mode: personal 与 item、amount、chance；个人模式不使用 weight。[个人奖励规则](PERSONAL-REWARDS.md)
+- 补给箱默认按权重抽选；supply-mode: independent 时，每项单独判定，chance: 1 为必出，数量可以是 min/max 或固定 amount。旧配置缺失奖励栏目时仍可回读 loot.yml。
+- 顶层 enabled: false 可停用并遮蔽同 ID 的旧配置。/nwd delete 移除目录条目，模板世界移入回收站。空副本回收由 instance.empty-recycle-minutes 控制，默认 5 分钟。两个地图类型都接受每副本与全局并发限制。
 
-- 顶层添加`enabled: false`可禁用这一副本，并阻止同ID旧配置重新生效。直接删除新文件则可能重新读到仍保留的旧配置。
-- 编辑器保存会检查外部编辑；发现配置已被手工修改时，拒绝覆盖，请先重载。关卡和首领分区保持手写内容。
-- 编辑器奖励箱会直接保存到新版副本文件的rewards中；旧副本继续写loot.yml，关闭空箱子则清空对应奖励池。
-- 删除自建副本会把对应文件标记为禁用，地图仍走原有回收站，不直接删除地图数据。
-- 回退旧JAR前，恢复备份的旧配置；新版文件可另存。1.5.0不认识`MYTHIC:`引用，回退时也要移除这些引用。
+## AI 工具接口 v1
+
+生成 YAML 前，可对解析后的对象使用 [dungeon-v2.schema.json](dungeon-v2.schema.json) 做基础结构检查。连续房间编号、每波总数、实时怪物目录等约束由服务端检查。手册与 Schema 同时打包在 JAR 的 docs 目录。
+
+控制台、RCON 或拥有 nwd.dev / nwd.admin 的玩家可调用。每次返回一个 JSON 对象，包含 apiVersion 和 ok；成功时取 data，失败时取 error。以下操作均为只读。
+
+| 命令 | 返回内容 |
+|---|---|
+| nwd api status | 插件版本、配置格式版本、MM 连接状态、操作列表 |
+| nwd api mobs [页码] | MM 注册的内部 ID，按名称排序，每页 20 个 |
+| nwd api resolve MM:LunarScout | 该引用的大小写 ID 和可用于副本战斗的实体类型 |
+| nwd api dungeons [页码] | 磁盘上 v2 副本的 ID，含停用项 |
+| nwd api check lunar_patrol | 文档结构、启用状态以及各 MM 引用的载体 |
+
+列表数据含 page、pageSize、total、ids，页码从 1 开始。check 读取磁盘上的 v2 目录，目录中其他损坏文档也会报告错误。它检查配置结构及显式 MM 引用；地图落脚点、技能执行、奖励和实际通关仍需开局验证。
+
+其他 Bukkit 插件可在主线程调用 `DungeonTools.inspect(YamlConfiguration)` 对内存草稿进行同样检查，成功返回 Map，失败抛出运行时异常；用 `MythicMobsSupport.available()`、`mobIds()`、`type("MM:LunarScout")` 查询连接、目录与载体。调用方在 plugin.yml 声明依赖 NWNDungeon。外部工具优先使用上表的版本化命令，无需直接访问 Java 运行时。

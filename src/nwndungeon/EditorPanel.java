@@ -48,7 +48,14 @@ public final class EditorPanel {
         public String rewardKind;
         /** 奖励箱编辑用：箱子的绝对坐标。 */
         public int[] rewardPos;
+        private LootWriter.EditSource rewardSource;
         private Inventory inventory;
+        private List<String> listNames = List.of();
+        private int listPage;
+        private boolean listHasNext;
+        private DungeonDef confirmDefinition;
+        private Editor.Session confirmSession;
+        private Editor.EntranceSession confirmEntrance;
 
         Holder(Kind kind, String dungeonName) {
             this.kind = kind;
@@ -109,6 +116,7 @@ public final class EditorPanel {
     private final Editor editor;
     private final WorldStore store;
     private final ChatPrompt prompt;
+    private static final int LIST_PAGE_SIZE = 45;
 
     public EditorPanel(NWNDungeon plugin, DungeonRegistry registry, Editor editor,
                        WorldStore store, ChatPrompt prompt) {
@@ -124,22 +132,33 @@ public final class EditorPanel {
     /** 面板 A：副本列表。 */
     /** 面板 A：副本列表。**按内容决定箱子大小**（没内容就 9 格一行，别开 54 格大箱子），按钮居中在最后一行。 */
     public void openList(Player player) {
+        openList(player, 0);
+    }
+
+    private void openList(Player player, int requestedPage) {
         if (player == null || !player.isOnline()) {
             return;
         }
         List<DungeonDef> dungeons = new ArrayList<>(registry.all());
         int entries = dungeons.size();
+        int pages = Math.max(1, (entries + LIST_PAGE_SIZE - 1) / LIST_PAGE_SIZE);
+        int page = Math.max(0, Math.min(requestedPage, pages - 1));
+        int first = page * LIST_PAGE_SIZE;
+        List<DungeonDef> visible = dungeons.subList(first, Math.min(first + LIST_PAGE_SIZE, entries));
         int size = entries == 0 ? 9 : (entries <= 18 ? 27 : (entries <= 36 ? 45 : 54));
         int actionRow = (size / 9 - 1) * 9;
 
         Holder holder = new Holder(Kind.LIST, null);
+        holder.listNames = visible.stream().map(def -> def.name).toList();
+        holder.listPage = page;
+        holder.listHasNext = page + 1 < pages;
         Inventory inventory = Bukkit.createInventory(holder, size,
                 Component.text("副本编辑器 · 自建副本", NamedTextColor.DARK_GRAY));
         holder.inventory = inventory;
         fillFrame(inventory, Material.BLACK_STAINED_GLASS_PANE);
 
         int slot = 0;
-        for (DungeonDef def : dungeons) {
+        for (DungeonDef def : visible) {
             if (slot >= actionRow) {
                 break;
             }
@@ -163,6 +182,19 @@ public final class EditorPanel {
                 Component.text("看完整流程与易错点", NamedTextColor.GRAY)));
         inventory.setItem(actionRow + 7, icon(Material.BARRIER,
                 Component.text("关闭", NamedTextColor.RED)));
+        if (pages > 1) {
+            inventory.setItem(actionRow + 4, icon(Material.PAPER,
+                    Component.text("第 " + (page + 1) + " / " + pages + " 页", NamedTextColor.WHITE),
+                    Component.text("共 " + entries + " 个自建副本", NamedTextColor.GRAY)));
+            if (page > 0) {
+                inventory.setItem(actionRow, icon(Material.ARROW,
+                        Component.text("上一页", NamedTextColor.AQUA)));
+            }
+            if (page + 1 < pages) {
+                inventory.setItem(actionRow + 8, icon(Material.ARROW,
+                        Component.text("下一页", NamedTextColor.AQUA)));
+            }
+        }
         player.openInventory(inventory);
     }
     private ItemStack dungeonIcon(DungeonDef def) {
@@ -368,6 +400,7 @@ public final class EditorPanel {
     /** 奖励箱编辑界面：一个虚拟箱子，关掉时把内容写进 loot.yml。 */
     public void openRewardEditor(Player player, String dungeonName, String kind, int[] pos) {
         Holder holder = new Holder(Kind.REWARD_EDIT, dungeonName);
+        holder.rewardSource = LootWriter.capture(plugin, dungeonName);
         holder.rewardKind = kind;
         holder.rewardPos = pos;
         Inventory inventory = Bukkit.createInventory(holder, 27,
@@ -383,7 +416,15 @@ public final class EditorPanel {
                 if (slot >= inventory.getSize()) {
                     break;
                 }
-                inventory.setItem(slot++, toItem(entry));
+                ItemStack item = toItem(entry);
+                int remaining = item.getAmount();
+                while (remaining > 0 && slot < inventory.getSize()) {
+                    int amount = Math.min(remaining, item.getMaxStackSize());
+                    ItemStack stack = item.clone();
+                    stack.setAmount(amount);
+                    inventory.setItem(slot++, stack);
+                    remaining -= amount;
+                }
             }
         }
         player.openInventory(inventory);
@@ -461,6 +502,9 @@ public final class EditorPanel {
 
     private void openConfirm(Player player, Kind kind, String dungeonName, String title, String hint) {
         Holder holder = new Holder(kind, dungeonName);
+        holder.confirmDefinition = exactDefinition(dungeonName);
+        holder.confirmSession = editor.byPlayer(player.getUniqueId());
+        holder.confirmEntrance = editor.entranceSession(player.getUniqueId());
         Inventory inventory = Bukkit.createInventory(holder, 27,
                 Component.text(title, NamedTextColor.DARK_GRAY));
         holder.inventory = inventory;
@@ -554,6 +598,15 @@ public final class EditorPanel {
 
     /** 处理面板点击；返回 true = 这个事件属于我们的面板。 */
     public boolean handleClick(InventoryClickEvent event) {
+        try { return handleClickChecked(event); }
+        catch (SafeYaml.Problem failure) {
+            event.getWhoClicked().sendMessage("§c操作未保存：" + failure.getMessage());
+            plugin.getLogger().warning(failure.getMessage());
+            return true;
+        }
+    }
+
+    private boolean handleClickChecked(InventoryClickEvent event) {
         if (!(event.getInventory().getHolder() instanceof Holder holder)) {
             return false;
         }
@@ -565,8 +618,11 @@ public final class EditorPanel {
             return true;
         }
         int slot = event.getRawSlot();
+        if (slot < 0 || slot >= event.getView().getTopInventory().getSize()) {
+            return true;
+        }
         switch (holder.kind) {
-            case LIST -> handleList(player, slot, event.isRightClick());
+            case LIST -> handleList(player, holder, slot, event.isRightClick());
             case EDITOR -> handleEditor(player, slot, holder.dungeonName, event.isRightClick());
             case ENTRANCE -> handleEntrance(player, slot);
             case INFO -> {
@@ -587,14 +643,18 @@ public final class EditorPanel {
             }
             case CONFIRM_DELETE -> {
                 if (slot == 11) {
-                    later(player, () -> deleteDungeon(player, holder.dungeonName));
+                    later(player, () -> {
+                        if (confirmationCurrent(player, holder)) { deleteDungeon(player, holder.dungeonName); }
+                    });
                 } else if (slot == 15) {
                     later(player, () -> openList(player));
                 }
             }
             case CONFIRM_ENTRANCE_DELETE -> {
                 if (slot == 11) {
-                    later(player, () -> deleteEntranceStructure(player, holder.dungeonName));
+                    later(player, () -> {
+                        if (confirmationCurrent(player, holder)) { deleteEntranceStructure(player, holder.dungeonName); }
+                    });
                 } else if (slot == 15) {
                     later(player, () -> openEntranceEditor(player));
                 }
@@ -602,9 +662,14 @@ public final class EditorPanel {
             case CONFIRM_CANCEL -> {
                 if (slot == 11) {
                     later(player, () -> {
+                        if (!confirmationCurrent(player, holder)) { return; }
                         Editor.Session session = editor.byPlayer(player.getUniqueId());
                         if (session != null) {
                             editor.cancel(player, session);
+                            if (editor.byPlayer(player.getUniqueId()) == session) {
+                                openEditor(player);
+                                return;
+                            }
                         }
                         openList(player);
                     });
@@ -615,10 +680,10 @@ public final class EditorPanel {
             case CONFIRM_CLEAR -> {
                 if (slot == 11) {
                     later(player, () -> {
-                        DungeonDef def = registry.get(holder.dungeonName);
+                        if (!confirmationCurrent(player, holder)) { return; }
+                        DungeonDef def = exactDefinition(holder.dungeonName);
                         if (def != null) {
-                            def.markers.clearAll();
-                            registry.save();
+                            updateMarkers(def, () -> { def.markers.clearAll(); return null; });
                             player.sendMessage("§a已清空「" + def.name + "」的全部标记。");
                         }
                         openEditor(player);
@@ -658,7 +723,7 @@ public final class EditorPanel {
         }
         String key = "reward".equalsIgnoreCase(holder.rewardKind) ? "reward-chest" : "supply-chest";
         int written;
-        try { written = LootWriter.write(plugin, holder.dungeonName, key, items); }
+        try { written = LootWriter.write(plugin, holder.dungeonName, key, items, holder.rewardSource); }
         catch (RuntimeException e) { player.sendMessage("§c奖励未保存：" + e.getMessage() + "；请先重载配置再编辑。"); return true; }
         if (items.isEmpty()) {
             player.sendMessage("§7箱子是空的 → 已清空 " + plugin.lootConfigFile(holder.dungeonName).getName() + " 的对应奖励池。");
@@ -681,11 +746,51 @@ public final class EditorPanel {
         });
     }
 
-    private void handleList(Player player, int slot, boolean rightClick) {
-        List<DungeonDef> list = new ArrayList<>(registry.all());
-        int entries = list.size();
-        int size = entries == 0 ? 9 : (entries <= 18 ? 27 : (entries <= 36 ? 45 : 54));
+    /** Save an inline marker edit, restoring the original values if mutation or save is rejected. */
+    private <T> T updateMarkers(DungeonDef def, java.util.function.Supplier<T> mutation) {
+        return registry.updateMarkers(def, mutation);
+    }
+
+    private DungeonDef exactDefinition(String name) {
+        return registry.all().stream().filter(def -> def.name.equals(name)).findFirst().orElse(null);
+    }
+
+    /** Recheck inside the scheduled action, after any reload/session change during the click event. */
+    private boolean confirmationCurrent(Player player, Holder holder) {
+        boolean definition = holder.confirmDefinition != null
+                && exactDefinition(holder.dungeonName) == holder.confirmDefinition;
+        boolean session = editor.byPlayer(player.getUniqueId()) == holder.confirmSession;
+        boolean entrance = editor.entranceSession(player.getUniqueId()) == holder.confirmEntrance;
+        boolean valid = switch (holder.kind) {
+            case CONFIRM_DELETE -> definition && session && entrance;
+            case CONFIRM_CLEAR -> definition && holder.confirmSession != null && session;
+            case CONFIRM_CANCEL -> holder.confirmSession != null && session;
+            case CONFIRM_ENTRANCE_DELETE -> definition && holder.confirmEntrance != null && entrance && session;
+            default -> false;
+        };
+        if (valid) { return true; }
+        rejectConfirmation(player);
+        return false;
+    }
+
+    private void rejectConfirmation(Player player) {
+        player.sendMessage("§e这个确认已失效，未执行操作；请重新打开面板后确认。");
+        if (editor.byPlayer(player.getUniqueId()) != null) { openEditor(player); }
+        else if (editor.entranceSession(player.getUniqueId()) != null) { openEntranceEditor(player); }
+        else { openList(player); }
+    }
+
+    private void handleList(Player player, Holder holder, int slot, boolean rightClick) {
+        int size = holder.inventory.getSize();
         int actionRow = (size / 9 - 1) * 9;
+        if (slot == actionRow && holder.listPage > 0) {
+            later(player, () -> openList(player, holder.listPage - 1));
+            return;
+        }
+        if (slot == actionRow + 8 && holder.listHasNext) {
+            later(player, () -> openList(player, holder.listPage + 1));
+            return;
+        }
         if (slot == actionRow + 1) {
             prompt.ask(player, "在聊天里打一个副本名（例如 §f熔岩要塞§r）", this::createDungeon);
             return;
@@ -703,10 +808,15 @@ public final class EditorPanel {
             player.closeInventory();
             return;
         }
-        if (slot >= entries) {
+        if (slot < 0 || slot >= holder.listNames.size()) {
             return;   // 空白格 / 分隔格
         }
-        DungeonDef def = list.get(slot);
+        DungeonDef def = exactDefinition(holder.listNames.get(slot));
+        if (def == null) {
+            player.sendMessage("§e这个副本已删除或禁用，已刷新列表，请重新选择。");
+            later(player, () -> openList(player, holder.listPage));
+            return;
+        }
         if (rightClick) {
             later(player, () -> openConfirm(player, Kind.CONFIRM_DELETE, def.name,
                     "确认删除", "配置与模板登记都会清掉，模板挪进 templates/_deleted/"));
@@ -775,13 +885,15 @@ public final class EditorPanel {
             reopen(player);
         } else if (slot == SLOT_CLEAR_WAVE) {
             int stage = editor.clampStage(def, session.stage);
-            int removed = 0;
-            for (Markers.Spawner spawner : new ArrayList<>(markers.spawnersAt(stage, session.wave))) {
-                if (markers.removeSpawner(spawner.pos)) {
-                    removed++;
+            int removed = updateMarkers(def, () -> {
+                int count = 0;
+                for (Markers.Spawner spawner : new ArrayList<>(markers.spawnersAt(stage, session.wave))) {
+                    if (markers.removeSpawner(spawner.pos)) {
+                        count++;
+                    }
                 }
-            }
-            registry.save();
+                return count;
+            });
             player.sendMessage("§a已清掉第 " + (stage + 1) + " 关第 " + session.wave + " 波的 "
                     + removed + " 个刷怪点。");
             reopen(player);
@@ -797,8 +909,7 @@ public final class EditorPanel {
             later(player, () -> openRewardEditor(player, dungeonName, kind,
                     Markers.of(chest.getLocation())));
         } else if (slot == SLOT_UNDO) {
-            String what = markers.undoLast();
-            registry.save();
+            String what = updateMarkers(def, markers::undoLast);
             player.sendMessage(what == null ? "§7没有可撤销的标记。" : "§a已撤销：" + what);
             reopen(player);
         } else if (slot == SLOT_GATE) {
@@ -852,7 +963,11 @@ public final class EditorPanel {
             later(player, () -> openConfirm(player, Kind.CONFIRM_CLEAR, dungeonName,
                     "确认清空标记", "只清标记，不会动世界里的方块"));
         } else if (slot == SLOT_SAVE) {
-            later(player, () -> editor.save(player, session));
+            later(player, () -> {
+                if (!editor.save(player, session) && editor.byPlayer(player.getUniqueId()) == session) {
+                    openEditor(player);
+                }
+            });
         } else if (slot == SLOT_CANCEL) {
             later(player, () -> openConfirm(player, Kind.CONFIRM_CANCEL, dungeonName,
                     "确认放弃改动", "这次编辑世界会被删掉，已保存的模板不动"));
@@ -1024,18 +1139,23 @@ public final class EditorPanel {
     }
 
     private void deleteDungeon(Player player, String name) {
-        DungeonDef def = registry.get(name);
+        DungeonDef def = exactDefinition(name);
         if (def == null) {
             player.sendMessage("§c没有这个副本。");
             openList(player);
             return;
         }
-        // 人可能正站在这个副本的编辑世界里：先按「放弃」把会话收掉（会把人送回去、删掉临时世界）
+        // Only discard the current edit after archival/configuration deletion succeeds.
         Editor.Session session = editor.byPlayer(player.getUniqueId());
-        if (session != null && session.dungeonName.equalsIgnoreCase(name)) {
-            editor.cancel(player, session);
+        if (exactDefinition(name) != def) {
+            rejectConfirmation(player);
+            return;
         }
         registry.delete(name, store);
+        if (session != null && session.dungeonName.equalsIgnoreCase(name)
+                && editor.byPlayer(player.getUniqueId()) == session) {
+            editor.cancel(player, session);
+        }
         player.sendMessage("§a已删除「" + def.name + "§a」（模板挪进 templates/_deleted/）。");
         openList(player);
     }
@@ -1048,7 +1168,7 @@ public final class EditorPanel {
      * 就能得到干净的一份。世界里已经放出去的那几座不受影响（把门打掉就失效）。
      */
     private void deleteEntranceStructure(Player player, String dungeonName) {
-        DungeonDef def = registry.findByName(dungeonName);
+        DungeonDef def = exactDefinition(dungeonName);
         if (def == null) {
             player.sendMessage("§c找不到这个副本。");
             openList(player);
